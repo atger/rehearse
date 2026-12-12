@@ -1,0 +1,33 @@
+# An example storyboard. rehearse writes files like this after the agent's
+# rehearsal; you can edit them by hand and keep them in git.
+version: 1
+title: Create and send an invoice
+goal: Show how to create an invoice for a new customer and send it
+app:
+  name: Acme Billing
+  url: https://billing.example.com
+options:
+  aspect: "16:9"
+  language: en
+  captions: true
+  pace_ms: 800
+steps:
+  - kind: click
+    element_id: nav-sales
+    label: Sales menu
+    narration: Everything about billing lives under Sales.
+  - kind: click
+    element_id: btn-new-invoice
+    label: New invoice button
+    narration: Click New Invoice to get started.
+  - kind: type
+    element_id: input-customer
+    label: Customer field
+    text: Globex Ltd
+    narration: Pick your customer, or type a new name.
+  - kind: click
+    element_id: btn-send
+    label: Send button
+    narration: When it looks right, send it straight from here.
+    pause_ms: 1500
+  - kind: done

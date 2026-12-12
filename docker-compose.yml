@@ -1,0 +1,96 @@
+# rehearse: one command to run everything.
+#
+#   cp .env.example .env
+#   docker compose up -d                      # app + sandbox
+#   docker compose --profile ollama up -d     # + local models on CPU
+#   docker compose --profile vllm up -d       # + local models on an NVIDIA GPU
+#   docker compose --profile tts up -d        # + local narration
+#
+# Then open http://localhost:8080
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ghcr.io/atger/rehearse:latest
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false # works before you create .env; the setup page explains what's missing
+    environment:
+      SANDBOX_URL: http://sandbox:7070
+      PLAYWRIGHT_URL: ws://sandbox:3000/
+    ports:
+      # localhost only; set REHEARSE_PORT in .env if 8080 is taken
+      - "127.0.0.1:${REHEARSE_PORT:-8080}:8080"
+    volumes:
+      # Named volumes avoid file-permission problems on Linux hosts.
+      # Copy exports out with: docker compose cp app:/data/exports ./exports
+      - data:/data
+      - recordings:/recordings:ro
+    networks: [models, sandbox]
+    depends_on:
+      sandbox:
+        condition: service_started
+
+  sandbox:
+    build:
+      context: .
+      dockerfile: sandbox/Dockerfile
+    image: ghcr.io/atger/rehearse-sandbox:latest
+    restart: unless-stopped
+    shm_size: 2gb # Chromium needs more shared memory than Docker's default
+    ports:
+      - "127.0.0.1:6080:6080" # noVNC live view (http://localhost:6080/vnc.html)
+    volumes:
+      - recordings:/recordings
+    # The sandbox reaches the internet (the app being demoed) but not the
+    # model services on the "models" network.
+    networks: [sandbox]
+
+  vllm:
+    profiles: [vllm]
+    image: vllm/vllm-openai:latest
+    restart: unless-stopped
+    command: >
+      --model ${VLLM_MODEL:-}
+      --kv-cache-dtype fp8
+      --max-model-len ${VLLM_MAX_MODEL_LEN:-32768}
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    networks: [models]
+    ipc: host
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  ollama:
+    profiles: [ollama]
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama:/root/.ollama
+    networks: [models]
+
+  tts:
+    profiles: [tts]
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+    restart: unless-stopped
+    networks: [models]
+
+networks:
+  models: {}
+  sandbox: {}
+
+volumes:
+  data: {}
+  recordings: {}
+  hf-cache: {}
+  ollama: {}
