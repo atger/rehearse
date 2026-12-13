@@ -1,7 +1,7 @@
 # rehearse app image: Go server with the React UI embedded, plus FFmpeg.
 
 # --- UI ---
-FROM node:22-alpine AS web
+FROM node:26-alpine AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
