@@ -146,6 +146,9 @@ func runFlow(ctx context.Context, ag agent.Agent, box *sandbox.Client, f flow) e
 	r := evalResult{Flow: f.Name, Model: ag.Name(), Reference: f.ReferenceSteps}
 	timed := &timedAgent{Agent: ag}
 	goal := f.Goal
+	if f.App.Kind == "computer" {
+		goal += "\n" + agent.ComputerNotes
+	}
 	if f.Notes != "" {
 		goal += "\nNotes about this app: " + f.Notes
 	}

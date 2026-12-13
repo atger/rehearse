@@ -24,10 +24,12 @@ type Player interface {
 
 // Event is one performed step, timed against the recording.
 type Event struct {
-	Step      int
-	Action    agent.Action
-	AtMS      int
-	EndMS     int
+	Step   int
+	Action agent.Action
+	AtMS   int
+	EndMS  int
+	// ClickMS is when the mouse button went down; 0 when nothing was clicked.
+	ClickMS   int
 	X, Y      int
 	Narration string
 }
@@ -132,7 +134,7 @@ func Record(ctx context.Context, p Player, sb *storyboard.Storyboard, opt Option
 			return take, err
 		}
 		take.Events = append(take.Events, Event{
-			Step: i, Action: step.Action, AtMS: t.AtMS, EndMS: t.EndMS, X: t.X, Y: t.Y, Narration: step.Narration,
+			Step: i, Action: step.Action, AtMS: t.AtMS, EndMS: t.EndMS, ClickMS: t.ClickMS, X: t.X, Y: t.Y, Narration: step.Narration,
 		})
 		hold := pause(sb, i)
 		if i < len(opt.Narration) {

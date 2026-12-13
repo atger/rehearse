@@ -104,6 +104,8 @@ func (w *Worker) Run(ctx context.Context) {
 					return // shutting down: the demo is requeued on next start
 				}
 				w.fail(d.ID, err)
+			} else {
+				w.report(d.ID)
 			}
 			break
 		}
@@ -129,6 +131,33 @@ func (w *Worker) fail(id int64, err error) {
 	}
 	d.Status, d.Error, d.Progress = store.StatusFailed, err.Error(), ""
 	w.Store.UpdateDemo(ctx, d)
+	w.Store.AddMessage(ctx, store.Message{DemoID: id, Role: "assistant", Text: "That failed: " + err.Error()})
+}
+
+// report tells the demo's chat how a finished stage went.
+func (w *Worker) report(id int64) {
+	ctx := context.Background()
+	d, err := w.Store.GetDemo(ctx, id)
+	if err != nil {
+		return
+	}
+	var text string
+	switch d.Status {
+	case store.StatusNeedsReview:
+		n := 0
+		if sb, err := storyboard.Load(d.StoryboardPath); err == nil {
+			n = len(sb.Steps) - 1 // without the closing "done"
+		}
+		text = fmt.Sprintf("Rehearsed: %d steps. Check the storyboard, then press Approve and record, or tell me what to change.", n)
+		if d.Error != "" {
+			text += " Note: " + d.Error
+		}
+	case store.StatusReady:
+		text = "The video is ready. Ask me for changes, or download it."
+	default:
+		return
+	}
+	w.Store.AddMessage(ctx, store.Message{DemoID: id, Role: "assistant", Text: text})
 }
 
 func (w *Worker) progress(id int64, format string, args ...any) {
@@ -186,6 +215,9 @@ func (w *Worker) explore(ctx context.Context, d store.Demo) (err error) {
 	d.ModelUsed = ag.Name()
 
 	goal := d.Goal
+	if app.Kind == "computer" {
+		goal += "\n" + agent.ComputerNotes
+	}
 	if app.SetupNotes != "" {
 		goal += "\nNotes about this app: " + app.SetupNotes
 	}
@@ -443,7 +475,7 @@ func (w *Worker) renderTake(ctx context.Context, d store.Demo, sb *storyboard.St
 	}
 	for _, e := range tf.Take.Events {
 		spec.Events = append(spec.Events, render.Event{
-			AtMS: e.AtMS, EndMS: e.EndMS, X: e.X, Y: e.Y,
+			AtMS: e.AtMS, EndMS: e.EndMS, ClickMS: e.ClickMS, X: e.X, Y: e.Y,
 			Point: hasPoint(e.Action) && (e.X != 0 || e.Y != 0),
 		})
 		// Narration comes from the current storyboard, so edited lines are used.

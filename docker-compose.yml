@@ -36,6 +36,9 @@ services:
         condition: service_started
 
   sandbox:
+    # linux/amd64 runs x64-only desktop apps on Apple Silicon or other ARM
+    # machines, through emulation. Leave unset to use this machine's CPU.
+    platform: ${SANDBOX_PLATFORM:-}
     build:
       context: .
       dockerfile: sandbox/Dockerfile

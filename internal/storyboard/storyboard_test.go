@@ -65,3 +65,18 @@ func TestUnknownFieldRejected(t *testing.T) {
 		t.Fatal("expected an error for an unknown field")
 	}
 }
+
+func TestComputerKind(t *testing.T) {
+	sb := &Storyboard{Version: FormatVersion, Goal: "Install Axon", App: App{Name: "Axon", Kind: "computer"},
+		Steps: []Step{{Action: agent.Action{Kind: agent.Wait, Text: "Setting up axon"}}}}
+	if err := sb.Validate(); err != nil {
+		t.Fatalf("computer app without a start page should be valid: %v", err)
+	}
+	if got := sb.App.Sandbox().Kind; got != "computer" {
+		t.Fatalf("sandbox kind = %q", got)
+	}
+	sb.App.Kind = "vm"
+	if err := sb.Validate(); err == nil {
+		t.Fatal("unknown kind should fail")
+	}
+}

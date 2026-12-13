@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { chromium, type Browser, type Page } from "playwright-core";
 import { collectElements, selectorCandidates } from "./page.js";
 import * as desktop from "./desktop.js";
+import * as computer from "./computer.js";
 import { platform } from "./platform.js";
 
 const port = Number(process.env.SANDBOX_PORT ?? 7070);
@@ -61,8 +62,9 @@ class HttpError extends Error {
 
 let browser: Browser | undefined;
 let page: Page | undefined;
-// mode is what the current session runs: a web app or a desktop app.
-let mode: "web" | "desktop" | undefined;
+// mode is what the current session runs: a web app, a desktop app, or a
+// whole Linux desktop (computer mode, for installation videos).
+let mode: "web" | "desktop" | "computer" | undefined;
 
 async function openBrowser(url: string): Promise<void> {
   await closeBrowser();
@@ -124,7 +126,7 @@ async function settle(p: Page): Promise<void> {
 }
 
 async function observe() {
-  if (mode === "desktop") {
+  if (mode === "desktop" || mode === "computer") {
     const uiTree = await desktop.observeDesktop();
     return { screenshot: (await desktop.screenshot(screenSize)).toString("base64"), ui_tree: uiTree, url: "", title: "" };
   }
@@ -188,15 +190,28 @@ async function glide(p: Page, x: number, y: number): Promise<void> {
   for (let i = 1; i <= steps; i++) {
     const k = i / steps;
     const e = k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2; // ease in-out
-    await p.mouse.move(from.x + (x - from.x) * e, from.y + (y - from.y) * e);
-    await sleep(14);
+    const px = from.x + (x - from.x) * e;
+    const py = from.y + (y - from.y) * e;
+    await p.mouse.move(px, py);
+    await screenPointer(px, py);
+    await sleep(10);
   }
   mouse = { x, y };
 }
 
+// screenPointer moves the real pointer too. Playwright moves the mouse
+// inside Chromium only, so without this the screen recording shows no
+// cursor. The browser is fullscreen at 0,0: page and screen coordinates
+// are the same.
+async function screenPointer(x: number, y: number): Promise<void> {
+  if (process.platform !== "linux") return;
+  await platform.move(Math.round(x), Math.round(y)).catch(() => {});
+}
+
 // Timing is reported relative to the start of the current recording, so
 // the renderer can zoom and place narration at the right moments.
-type Timing = { at_ms?: number; end_ms?: number };
+// click_ms is when the mouse button went down, for the click ring.
+type Timing = { at_ms?: number; end_ms?: number; click_ms?: number };
 const since = () => (recorder ? Date.now() - recorder.started : undefined);
 
 // act performs one action. With human set (replay), the mouse glides to
@@ -208,6 +223,7 @@ async function act(a: Action, human: boolean, timing: Timing): Promise<Target | 
   timing.at_ms = since();
   const move = async (t: Target) => {
     if (human) await glide(p, t.x, t.y);
+    else await screenPointer(t.x, t.y);
     mouse = { x: t.x, y: t.y };
   };
   const need = (): Target => {
@@ -218,18 +234,21 @@ async function act(a: Action, human: boolean, timing: Timing): Promise<Target | 
     case "click": {
       const t = need();
       await move(t);
+      timing.click_ms = since();
       await p.mouse.click(t.x, t.y);
       break;
     }
     case "double_click": {
       const t = need();
       await move(t);
+      timing.click_ms = since();
       await p.mouse.dblclick(t.x, t.y);
       break;
     }
     case "type":
       if (target) {
         await move(target);
+        timing.click_ms = since();
         await p.mouse.click(target.x, target.y);
       }
       await p.keyboard.type(a.text ?? "", { delay: human ? 60 : 0 });
@@ -254,7 +273,8 @@ async function act(a: Action, human: boolean, timing: Timing): Promise<Target | 
       await p.goto(a.text ?? "", { waitUntil: "domcontentloaded", timeout: 60_000 });
       break;
     case "wait":
-      await p.waitForTimeout(Math.min(a.wait_ms || 1000, 30_000));
+      if (a.text) await p.getByText(a.text).first().waitFor({ timeout: untilTimeout(a) });
+      else await p.waitForTimeout(Math.min(a.wait_ms || 1000, 30_000));
       break;
     case "drag": {
       const t = need();
@@ -276,10 +296,18 @@ async function act(a: Action, human: boolean, timing: Timing): Promise<Target | 
   return target;
 }
 
+// untilTimeout is how long a wait-for-text step may take: wait_ms when
+// set (at most 15 minutes), else 5 minutes.
+function untilTimeout(a: Action): number {
+  return a.wait_ms && a.wait_ms > 0 ? Math.min(a.wait_ms, 15 * 60_000) : 5 * 60_000;
+}
+
 // actDesktop performs an action on a desktop app with xdotool.
 async function actDesktop(a: Action, human: boolean, timing: Timing): Promise<Target | undefined> {
   let target: Target | undefined;
-  if (a.element_id || a.selector) {
+  if (a.kind === "wait") {
+    // Waits have no target; a wait for text matches anywhere on screen.
+  } else if (a.element_id || a.selector) {
     try {
       target = await desktop.locate(a.element_id, a.selector);
     } catch (e) {
@@ -311,16 +339,18 @@ async function actDesktop(a: Action, human: boolean, timing: Timing): Promise<Ta
   };
   switch (a.kind) {
     case "click":
+    case "double_click": {
       await moveTo(need());
-      await platform.click("left", 1);
+      const before = mode === "computer" ? await computer.windowsBefore() : "";
+      timing.click_ms = since();
+      await platform.click("left", a.kind === "click" ? 1 : 2);
+      if (mode === "computer") await computer.settleAfterClick(before);
       break;
-    case "double_click":
-      await moveTo(need());
-      await platform.click("left", 2);
-      break;
+    }
     case "type":
       if (target) {
         await moveTo(target);
+        timing.click_ms = since();
         await platform.click("left", 1);
       }
       await platform.type(a.text ?? "", human ? 60 : 8);
@@ -335,7 +365,10 @@ async function actDesktop(a: Action, human: boolean, timing: Timing): Promise<Ta
       break;
     }
     case "wait":
-      await sleep(Math.min(a.wait_ms || 1000, 30_000));
+      // With text: wait until it appears on screen (slow downloads and
+      // installs); otherwise a fixed pause.
+      if (a.text) await computer.waitForText(a.text, untilTimeout(a));
+      else await sleep(Math.min(a.wait_ms || 1000, 30_000));
       break;
     case "drag": {
       await moveTo(need());
@@ -345,7 +378,7 @@ async function actDesktop(a: Action, human: boolean, timing: Timing): Promise<Ta
       break;
     }
     case "navigate":
-      throw new HttpError(422, "navigate only works for web apps");
+      throw new HttpError(422, "navigate only works for web apps; in computer mode, type the address into the browser");
     case "done":
       break;
     default:
@@ -423,7 +456,7 @@ async function route(req: IncomingMessage): Promise<[number, unknown]> {
   const key = `${req.method} ${new URL(req.url ?? "/", "http://x").pathname}`;
   switch (key) {
     case "GET /health":
-      return [200, { ok: true, session: mode ?? "", recording: !!recorder, screen: screenSize, kinds: ["web", "desktop"] }];
+      return [200, { ok: true, session: mode ?? "", recording: !!recorder, screen: screenSize, kinds: process.platform === "linux" ? ["web", "desktop", "computer"] : ["web", "desktop"] }];
     case "POST /session/open": {
       const { kind, url, launch } = await readBody<{ kind?: string; url?: string; launch?: string }>(req);
       if (url && !/^https?:\/\//.test(url)) throw new HttpError(400, "url must be an http(s) URL");
@@ -433,6 +466,19 @@ async function route(req: IncomingMessage): Promise<[number, unknown]> {
           await closeAll();
           await openBrowser(url);
           mode = "web";
+          return observe();
+        })];
+      }
+      if (kind === "computer") {
+        return [200, await serial(async () => {
+          await closeAll();
+          try {
+            await computer.openComputer(url);
+          } catch (e) {
+            await computer.closeComputer().catch(() => {});
+            throw new HttpError(422, `couldn't start the computer: ${(e as Error).message}`);
+          }
+          mode = "computer";
           return observe();
         })];
       }
@@ -456,7 +502,7 @@ async function route(req: IncomingMessage): Promise<[number, unknown]> {
       if (!action?.kind) throw new HttpError(400, "action.kind is required");
       if (!mode) throw new HttpError(409, "no app open: call /session/open first");
       const timing: Timing = {};
-      const target = await serial(() => (mode === "desktop" ? actDesktop(action, !!human, timing) : act(action, !!human, timing)));
+      const target = await serial(() => (mode === "web" ? act(action, !!human, timing) : actDesktop(action, !!human, timing)));
       return [200, { target, ...timing }];
     }
     case "POST /session/close":
@@ -512,6 +558,7 @@ createServer(async (req, res) => {
 async function closeAll(): Promise<void> {
   await closeBrowser();
   await desktop.closeDesktop();
+  await computer.closeComputer();
   mode = undefined;
 }
 

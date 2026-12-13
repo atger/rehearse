@@ -2,7 +2,7 @@
 
 **Practice makes perfect demos.** An AI agent rehearses your product, you approve the script, and it records the clean take.
 
-> **Status: early development.** The full pipeline works end to end for web apps and Linux desktop apps: rehearse, review, record, zoom, narration, captions, MP4. It has been tested with a scripted stand-in model, not yet benchmarked with real models, so which models work well is still open. Windows support is written but untested. Expect rough edges.
+> **Status: early development.** The full pipeline works end to end for web apps and Linux desktop apps: rehearse, review, record, zoom, narration, captions, MP4. Gemma 4 31B (through the Gemini API) passes all four evaluation flows; other models are untested. Windows support is written but untested. Expect rough edges.
 
 ## How it works
 
@@ -20,7 +20,7 @@ When your product changes, replay the same storyboard to re-record the demo. If 
 - **Self-hosted.** Runs on your machine with one `docker compose up`. No account, no cloud service.
 - **Bring any model.** Local models through vLLM or Ollama by default, or Claude and Gemini when you set an API key. With local models, nothing leaves your machine.
 - **Demos as code.** Storyboards are plain YAML files you can review and keep in git ([example](examples/invoice-demo.yaml)). Re-record them from the command line or in CI ([docs/ci.md](docs/ci.md)).
-- **Web and desktop apps.** Web apps, Linux desktop apps installed from a download URL ([docs/desktop-apps.md](docs/desktop-apps.md)), and Windows apps in a Windows VM ([docs/windows.md](docs/windows.md)).
+- **Web and desktop apps.** Web apps, Linux desktop apps installed from a download URL ([docs/desktop-apps.md](docs/desktop-apps.md)), installation videos on a fresh Linux desktop ([docs/installation-videos.md](docs/installation-videos.md)), and Windows apps in a Windows VM ([docs/windows.md](docs/windows.md)).
 - **Open source.** Apache-2.0.
 
 ## Quick start
@@ -38,10 +38,10 @@ Open <http://localhost:8080>. If port 8080 is already in use, set `REHEARSE_PORT
 
 Then:
 
-1. Add your app (its URL, plus notes such as demo login details).
-2. Write a goal, e.g. "Show how to create an invoice and send it". Watch the agent in the live view.
-3. Review the storyboard: edit narration, reorder or delete steps, change aspect ratio, zoom and pace. Approve it.
-4. Download the MP4. Edit and re-render, or record again after your app changes.
+1. In the chat box, describe the video in your own words, with the link: "Show how to create an invoice on https://app.example.com and send it", or "Show how to download MyApp from https://example.com/download and install it on a fresh Ubuntu computer". rehearse works out the app, where to start and the story, saves the app, and starts rehearsing.
+2. The Studio opens. Watch the agent in the live view.
+3. Review the storyboard: edit steps by hand, or ask in the chat ("make the narration friendlier", "cut the pause after step 3", "turn captions off"). Approve it.
+4. Download the MP4. Ask for more changes and re-render, or record again after your app changes.
 
 > On macOS with Colima, if `docker compose up --build` hangs after the images are built, run it with `COMPOSE_BAKE=false`.
 
@@ -69,7 +69,7 @@ To add a model, run the evals and open a [model report](.github/ISSUE_TEMPLATE/m
 
 ### Optional services
 
-- `docker compose --profile tts up -d` starts local narration (Kokoro). Set `TTS_BASE_URL=http://tts:8880/v1`, or choose it in Settings. Without narration, videos still get captions.
+- **Narration voice.** With `GEMINI_API_KEY` set, demos are narrated with Gemini's voices automatically. Pick and preview a voice in Settings, or per demo in the storyboard editor. For local narration, `docker compose --profile tts up -d` starts Kokoro; set `TTS_BASE_URL=http://tts:8880/v1` or choose it in Settings. Without narration, videos still get captions.
 - The sandbox's live view is at <http://localhost:6080/vnc.html>.
 
 All configuration options are documented in [.env.example](.env.example).

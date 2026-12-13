@@ -16,6 +16,7 @@ export type Status = {
   version: string;
   planner: Backend;
   speech: boolean;
+  speech_provider?: SpeechProvider;
   sandbox: Component;
   windows_sandbox?: Component;
   store: Component;
@@ -32,7 +33,7 @@ export type App = {
   created_at: string;
 };
 
-export type AppKind = "web" | "desktop" | "windows";
+export type AppKind = "web" | "desktop" | "computer" | "windows";
 type AppInput = Pick<App, "name" | "kind" | "url" | "setup_notes" | "launch">;
 
 export type DemoStatus =
@@ -114,21 +115,53 @@ export type Connection = {
   has_api_key: boolean;
 };
 
+export type SpeechProvider = "gemini" | "openai";
+// The speech kinds the Settings page can save.
+export type SpeechKind = "gemini" | "openai_compatible" | "off";
+
+export type Voice = { id: string; label: string };
+
 export type Settings = {
   planner: Connection | null;
-  speech: Connection | null;
+  speech: (Omit<Connection, "kind"> & { kind?: SpeechKind }) | null;
   effective: Backend;
   speech_source: "settings" | "env" | "";
   speech_url?: string;
+  // The narration in use right now; "" when it is off.
+  speech_provider: SpeechProvider | "";
+  speech_model?: string;
+  speech_voice?: string;
+  gemini_key_available: boolean;
 };
 
 export type ConnectionUpdate = {
-  kind: BackendKind;
+  kind: BackendKind | SpeechKind;
   base_url: string;
   model: string;
   voice: string;
   // null keeps the saved key, "" clears it.
   api_key: string | null;
+};
+
+export type BriefNote = {
+  app: string;
+  app_id: number;
+  new_app: boolean;
+  kind: AppKind;
+  url?: string;
+  story: string;
+  notes?: string;
+};
+
+export type EditNote = { changes?: string[]; rehearse?: boolean };
+
+export type Message = {
+  id: number;
+  demo_id: number;
+  role: "user" | "assistant";
+  text: string;
+  data?: BriefNote | EditNote;
+  created_at: string;
 };
 
 export type ModelTest = { models: string[]; model: string; model_found: boolean; latency_ms: number };
@@ -157,11 +190,18 @@ export const api = {
   resetSpeech: () => request<Settings>("DELETE", "/api/settings/speech"),
   testModel: (c?: { kind: BackendKind; base_url: string; model: string; api_key: string }) =>
     request<ModelTest>("POST", "/api/models/test", c),
-  testSpeech: async (text: string, voice: string): Promise<Blob> => {
+  voices: (provider?: SpeechProvider | "openai_compatible") =>
+    request<{ provider: SpeechProvider; voices: Voice[] }>(
+      "GET",
+      "/api/speech/voices" + (provider ? `?provider=${provider}` : ""),
+    ),
+  // connection previews unsaved Settings values; without it the saved
+  // narration is used.
+  testSpeech: async (text: string, voice: string, connection?: ConnectionUpdate): Promise<Blob> => {
     const res = await fetch("/api/speech/test", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, voice }),
+      body: JSON.stringify({ text, voice, connection }),
     });
     if (!res.ok) throw new Error(((await res.json().catch(() => ({}))) as { error?: string }).error ?? res.statusText);
     return res.blob();
@@ -171,6 +211,13 @@ export const api = {
   createApp: (a: AppInput) => request<App>("POST", "/api/apps", a),
   updateApp: (id: number, a: AppInput) => request<App>("PUT", `/api/apps/${id}`, a),
   deleteApp: (id: number) => request<void>("DELETE", `/api/apps/${id}`),
+
+  // start reads a chat request for a new video. It returns the new demo,
+  // or a question when something essential is missing.
+  start: (text: string) => request<{ demo?: Demo; question?: string }>("POST", "/api/start", { text }),
+  messages: (id: number) => request<Message[]>("GET", `/api/demos/${id}/messages`),
+  sendMessage: (id: number, text: string) =>
+    request<{ messages: Message[]; demo: Demo }>("POST", `/api/demos/${id}/messages`, { text }),
 
   demos: () => request<Demo[]>("GET", "/api/demos"),
   demo: (id: number) => request<Demo>("GET", `/api/demos/${id}`),
@@ -205,3 +252,10 @@ export const busyStatuses: DemoStatus[] = [
   "render_queued",
   "rendering",
 ];
+
+export const kindLabels: Record<AppKind, string> = {
+  web: "Web",
+  desktop: "Linux app",
+  computer: "Install · Linux",
+  windows: "Windows",
+};

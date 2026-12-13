@@ -22,3 +22,15 @@ func New(b agent.Backend) (agent.Agent, error) {
 	}
 	return nil, errors.New(b.Reason)
 }
+
+// NewAsker returns the chat model for b: the same model as the planner.
+func NewAsker(b agent.Backend) (agent.Asker, error) {
+	a, err := New(b)
+	if err != nil {
+		return nil, err
+	}
+	if asker, ok := a.(agent.Asker); ok {
+		return asker, nil
+	}
+	return nil, errors.New("this model can't answer chat messages")
+}

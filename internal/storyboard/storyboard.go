@@ -143,8 +143,10 @@ func (sb *Storyboard) Validate() error {
 		if sb.App.URL == "" && sb.App.Launch == "" {
 			errs = append(errs, errors.New("a desktop app needs app.url (a download) or app.launch"))
 		}
+	case "computer":
+		// The start page is optional: the agent may begin at the desktop.
 	default:
-		errs = append(errs, fmt.Errorf("app.kind %q: use web, desktop or windows", sb.App.Kind))
+		errs = append(errs, fmt.Errorf("app.kind %q: use web, desktop, computer or windows", sb.App.Kind))
 	}
 	if sb.Options.Zoom != 0 && (sb.Options.Zoom < 1 || sb.Options.Zoom > 3) {
 		errs = append(errs, fmt.Errorf("options.zoom %v must be between 1 and 3", sb.Options.Zoom))

@@ -150,8 +150,23 @@ func (m *Manager) SetSpeech(ctx context.Context, u *Update) error {
 		s.Speech = nil
 		return m.save(ctx, s)
 	}
-	if u.BaseURL == "" {
-		return errors.New("base_url is required")
+	switch u.Kind {
+	case SpeechOff:
+		s.Speech = &Connection{Kind: SpeechOff}
+		return m.save(ctx, s)
+	case agent.BackendGemini:
+		u.BaseURL = ""
+		hasKey := (u.APIKey != nil && *u.APIKey != "") || (u.APIKey == nil && s.Speech != nil && s.Speech.APIKeyEnc != "")
+		if !hasKey && m.geminiKey(ctx, s) == "" {
+			return errors.New("a Gemini API key is required: paste one here, or set GEMINI_API_KEY in .env")
+		}
+	case agent.BackendOpenAI, "":
+		u.Kind = agent.BackendOpenAI
+		if u.BaseURL == "" {
+			return errors.New("base_url is required")
+		}
+	default:
+		return fmt.Errorf("unknown speech kind %q", u.Kind)
 	}
 	if s.Speech, err = m.apply(s.Speech, *u); err != nil {
 		return err
@@ -182,21 +197,106 @@ func (m *Manager) Planner(ctx context.Context) agent.Backend {
 	return agent.ResolvePlanner(m.cfg, &b)
 }
 
-// Speech returns the narration client, or nil when narration is off.
+// SpeechOff is the speech kind that turns narration off.
+const SpeechOff agent.BackendKind = "off"
+
+// geminiKey finds a Gemini key to reuse for speech: .env first, then a key
+// saved for a Gemini planner.
+func (m *Manager) geminiKey(ctx context.Context, s Saved) string {
+	if m.cfg.GeminiAPIKey != "" {
+		return m.cfg.GeminiAPIKey
+	}
+	if s.Planner != nil && s.Planner.Kind == agent.BackendGemini {
+		if key, err := m.decrypt(s.Planner.APIKeyEnc); err == nil {
+			return key
+		}
+	}
+	return ""
+}
+
+// Speech returns the narration client, or nil when narration is off. The
+// order is: saved settings, then TTS_PROVIDER / TTS_BASE_URL in .env, then
+// Gemini whenever a Gemini key is available.
 func (m *Manager) Speech(ctx context.Context) *tts.Client {
+	c, _ := m.speech(ctx)
+	return c
+}
+
+// speech also says where the choice came from: "settings" or "env".
+func (m *Manager) speech(ctx context.Context) (*tts.Client, string) {
 	s, _ := m.Load(ctx)
-	if s.Speech != nil {
-		key, _ := m.decrypt(s.Speech.APIKeyEnc)
-		c := tts.New(s.Speech.BaseURL, key, s.Speech.Model)
-		c.Voice = s.Speech.Voice
-		return c
+	if sp := s.Speech; sp != nil {
+		key, _ := m.decrypt(sp.APIKeyEnc)
+		var c *tts.Client
+		switch sp.Kind {
+		case SpeechOff:
+			return nil, "settings"
+		case agent.BackendGemini:
+			if key == "" {
+				key = m.geminiKey(ctx, s)
+			}
+			c = tts.NewGemini(key, sp.Model)
+		default:
+			c = tts.New(sp.BaseURL, key, sp.Model)
+		}
+		c.Voice = sp.Voice
+		return c, "settings"
 	}
-	if m.cfg.TTSBaseURL != "" {
-		c := tts.New(m.cfg.TTSBaseURL, m.cfg.TTSAPIKey, m.cfg.TTSModel)
-		c.Voice = m.cfg.TTSVoice
-		return c
+	var c *tts.Client
+	switch p := m.cfg.TTSProvider; {
+	case p == "off":
+		return nil, "env"
+	case p != "gemini" && m.cfg.TTSBaseURL != "":
+		c = tts.New(m.cfg.TTSBaseURL, m.cfg.TTSAPIKey, m.cfg.TTSModel)
+	case p != "openai":
+		key := m.cfg.TTSAPIKey
+		if key == "" {
+			key = m.geminiKey(ctx, s)
+		}
+		if key == "" {
+			return nil, ""
+		}
+		c = tts.NewGemini(key, m.cfg.TTSModel)
+	default:
+		return nil, ""
 	}
-	return nil
+	c.Voice = m.cfg.TTSVoice
+	return c, "env"
+}
+
+// SpeechFor builds a narration client from unsaved Settings-page values, for
+// the voice preview. A missing key falls back to the saved or .env key.
+func (m *Manager) SpeechFor(ctx context.Context, u Update) (*tts.Client, error) {
+	s, _ := m.Load(ctx)
+	key := ""
+	if u.APIKey != nil {
+		key = *u.APIKey
+	} else if s.Speech != nil && s.Speech.Kind == u.Kind {
+		key, _ = m.decrypt(s.Speech.APIKeyEnc)
+	}
+	var c *tts.Client
+	switch u.Kind {
+	case agent.BackendGemini:
+		if key == "" {
+			key = m.geminiKey(ctx, s)
+		}
+		if key == "" {
+			return nil, errors.New("a Gemini API key is required: paste one here, or set GEMINI_API_KEY in .env")
+		}
+		c = tts.NewGemini(key, u.Model)
+	case agent.BackendOpenAI:
+		if u.BaseURL == "" {
+			return nil, errors.New("base_url is required")
+		}
+		if key == "" {
+			key = m.cfg.TTSAPIKey
+		}
+		c = tts.New(u.BaseURL, key, u.Model)
+	default:
+		return nil, fmt.Errorf("unknown speech kind %q", u.Kind)
+	}
+	c.Voice = u.Voice
+	return c, nil
 }
 
 // Public is what the Settings page sees: no keys, only whether one is saved.
@@ -224,6 +324,13 @@ type View struct {
 	// SpeechSource is "settings", "env" or "" (narration off).
 	SpeechSource string `json:"speech_source"`
 	SpeechURL    string `json:"speech_url,omitempty"`
+	// SpeechProvider, SpeechModel and SpeechVoice describe the narration
+	// rehearse will use right now; SpeechProvider is "" when it is off.
+	SpeechProvider tts.Provider `json:"speech_provider"`
+	SpeechModel    string       `json:"speech_model,omitempty"`
+	SpeechVoice    string       `json:"speech_voice,omitempty"`
+	// GeminiKeyAvailable means Gemini speech works without pasting a key.
+	GeminiKeyAvailable bool `json:"gemini_key_available"`
 }
 
 // View returns the Settings page's data.
@@ -233,11 +340,12 @@ func (m *Manager) View(ctx context.Context) (View, error) {
 		return View{}, err
 	}
 	v := View{Planner: public(s.Planner), Speech: public(s.Speech), Effective: m.Planner(ctx)}
-	switch {
-	case s.Speech != nil:
-		v.SpeechSource, v.SpeechURL = "settings", s.Speech.BaseURL
-	case m.cfg.TTSBaseURL != "":
-		v.SpeechSource, v.SpeechURL = "env", m.cfg.TTSBaseURL
+	v.GeminiKeyAvailable = m.geminiKey(ctx, s) != ""
+	if c, src := m.speech(ctx); c != nil {
+		v.SpeechSource, v.SpeechProvider, v.SpeechModel, v.SpeechVoice = src, c.Provider, c.Model, c.VoiceFor("")
+		if c.Provider == tts.OpenAI {
+			v.SpeechURL = c.BaseURL
+		}
 	}
 	return v, nil
 }

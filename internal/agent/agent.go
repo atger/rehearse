@@ -114,6 +114,13 @@ type Agent interface {
 	Step(ctx context.Context, goal string, history []Step, obs Observation) ([]Action, error)
 }
 
+// Asker answers a one-off question as JSON matching schema (a strict JSON
+// Schema object). It powers the chat: reading a request for a new video,
+// and editing a storyboard from a message.
+type Asker interface {
+	Ask(ctx context.Context, system, user string, schema map[string]any) (string, error)
+}
+
 // ErrNotImplemented is returned by adapters that are not built yet.
 var ErrNotImplemented = errors.New("not implemented yet")
 

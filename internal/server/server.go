@@ -25,6 +25,7 @@ import (
 	"github.com/atger/rehearse/internal/settings"
 	"github.com/atger/rehearse/internal/store"
 	"github.com/atger/rehearse/internal/storyboard"
+	"github.com/atger/rehearse/internal/tts"
 	"github.com/atger/rehearse/internal/version"
 	"github.com/atger/rehearse/internal/webui"
 )
@@ -40,11 +41,15 @@ type Server struct {
 	worker   Waker
 	log      *slog.Logger
 	http     *http.Client
+	// asker returns the chat model; tests replace it.
+	asker func(ctx context.Context) (agent.Asker, error)
 }
 
 // New returns a Server. worker may be nil (tests).
 func New(cfg config.Config, st *store.Store, set *settings.Manager, worker Waker, log *slog.Logger) *Server {
-	return &Server{cfg: cfg, store: st, settings: set, worker: worker, log: log, http: &http.Client{Timeout: 3 * time.Second}}
+	s := &Server{cfg: cfg, store: st, settings: set, worker: worker, log: log, http: &http.Client{Timeout: 3 * time.Second}}
+	s.asker = func(ctx context.Context) (agent.Asker, error) { return models.NewAsker(set.Planner(ctx)) }
+	return s
 }
 
 // Handler returns the root HTTP handler.
@@ -62,11 +67,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/settings/speech", s.deleteConnection(s.settings.SetSpeech))
 	mux.HandleFunc("POST /api/models/test", s.testModel)
 	mux.HandleFunc("POST /api/speech/test", s.testSpeech)
+	mux.HandleFunc("GET /api/speech/voices", s.speechVoices)
 
 	mux.HandleFunc("GET /api/apps", s.listApps)
 	mux.HandleFunc("POST /api/apps", s.createApp)
 	mux.HandleFunc("PUT /api/apps/{id}", s.updateApp)
 	mux.HandleFunc("DELETE /api/apps/{id}", s.deleteApp)
+
+	mux.HandleFunc("POST /api/start", s.start)
+	mux.HandleFunc("GET /api/demos/{id}/messages", s.listMessages)
+	mux.HandleFunc("POST /api/demos/{id}/messages", s.postMessage)
 
 	mux.HandleFunc("GET /api/demos", s.listDemos)
 	mux.HandleFunc("POST /api/demos", s.createDemo)
@@ -99,7 +109,9 @@ type statusResponse struct {
 	Version string        `json:"version"`
 	Planner agent.Backend `json:"planner"`
 	Speech  bool          `json:"speech"`
-	Sandbox component     `json:"sandbox"`
+	// SpeechProvider is "gemini" or "openai" when narration is on.
+	SpeechProvider string    `json:"speech_provider,omitempty"`
+	Sandbox        component `json:"sandbox"`
 	// WindowsSandbox is set only when WINDOWS_SANDBOX_URL is configured.
 	WindowsSandbox *component `json:"windows_sandbox,omitempty"`
 	Store          component  `json:"store"`
@@ -119,6 +131,9 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		Sandbox:     s.checkSandbox(r.Context(), s.cfg.SandboxURL),
 		Store:       component{OK: true},
 		LiveViewURL: s.cfg.LiveViewURL,
+	}
+	if sp := s.settings.Speech(r.Context()); sp != nil {
+		resp.SpeechProvider = string(sp.Provider)
 	}
 	if s.cfg.WindowsSandboxURL != "" {
 		c := s.checkSandbox(r.Context(), s.cfg.WindowsSandboxURL)
@@ -245,22 +260,34 @@ func (s *Server) testModel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) testSpeech(w http.ResponseWriter, r *http.Request) {
-	sp := s.settings.Speech(r.Context())
-	if sp == nil {
-		writeError(w, http.StatusBadRequest, "narration is off: start the tts profile and set TTS_BASE_URL, or add a speech server in Settings")
-		return
-	}
 	var in struct {
 		Text  string `json:"text"`
 		Voice string `json:"voice"`
+		// Connection, when set, previews unsaved Settings-page values.
+		Connection *settings.Update `json:"connection"`
 	}
 	if r.ContentLength > 0 && !readJSON(w, r, &in) {
+		return
+	}
+	sp := s.settings.Speech(r.Context())
+	if in.Connection != nil {
+		var err error
+		if sp, err = s.settings.SpeechFor(r.Context(), *in.Connection); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if sp == nil {
+		writeError(w, http.StatusBadRequest, "narration is off: choose a speech service in Settings")
 		return
 	}
 	if in.Text == "" {
 		in.Text = "Hi! This is how your demo narration will sound."
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	if len(in.Text) > 500 {
+		in.Text = in.Text[:500]
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	audio, err := sp.Speak(ctx, in.Text, in.Voice)
 	if err != nil {
@@ -269,6 +296,20 @@ func (s *Server) testSpeech(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "audio/wav")
 	w.Write(audio)
+}
+
+// speechVoices lists the voices for a provider (default: the one in use).
+func (s *Server) speechVoices(w http.ResponseWriter, r *http.Request) {
+	p := tts.Provider(r.URL.Query().Get("provider"))
+	if p == "" || p == "openai_compatible" {
+		p = tts.OpenAI
+		if r.URL.Query().Get("provider") == "" {
+			if sp := s.settings.Speech(r.Context()); sp != nil {
+				p = sp.Provider
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"provider": p, "voices": tts.Voices(p)})
 }
 
 // --- apps ---
@@ -283,34 +324,43 @@ func (s *Server) listApps(w http.ResponseWriter, r *http.Request) {
 }
 
 func validApp(w http.ResponseWriter, a *store.App) bool {
+	if err := checkApp(a); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
+}
+
+// checkApp tidies an app and says what is wrong with it, if anything.
+func checkApp(a *store.App) error {
 	a.Name = strings.TrimSpace(a.Name)
 	a.URL = strings.TrimSpace(a.URL)
 	a.Launch = strings.TrimSpace(a.Launch)
 	if a.Name == "" {
-		writeError(w, http.StatusBadRequest, "name is required")
-		return false
+		return errors.New("name is required")
 	}
 	switch a.Kind {
 	case "", "web":
 		a.Kind, a.Launch = "web", ""
 		if !isHTTPURL(a.URL) {
-			writeError(w, http.StatusBadRequest, "url must be an http(s) URL")
-			return false
+			return errors.New("url must be an http(s) URL")
 		}
 	case "desktop", "windows":
 		if a.URL != "" && !isHTTPURL(a.URL) {
-			writeError(w, http.StatusBadRequest, "the download URL must be an http(s) URL")
-			return false
+			return errors.New("the download URL must be an http(s) URL")
 		}
 		if a.URL == "" && a.Launch == "" {
-			writeError(w, http.StatusBadRequest, "a desktop app needs a download URL or a launch command")
-			return false
+			return errors.New("a desktop app needs a download URL or a launch command")
+		}
+	case "computer":
+		a.Launch = ""
+		if a.URL != "" && !isHTTPURL(a.URL) {
+			return errors.New("the start page must be an http(s) URL")
 		}
 	default:
-		writeError(w, http.StatusBadRequest, `kind must be "web", "desktop" or "windows"`)
-		return false
+		return errors.New(`kind must be "web", "desktop", "computer" or "windows"`)
 	}
-	return true
+	return nil
 }
 
 func (s *Server) createApp(w http.ResponseWriter, r *http.Request) {

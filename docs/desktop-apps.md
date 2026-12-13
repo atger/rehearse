@@ -6,7 +6,7 @@ rehearse can demo Linux desktop apps as well as web apps. The sandbox downloads 
 
 In the dashboard, add an app and choose **Linux desktop app**:
 
-- **Download URL**: where to get the app. Supported: `.AppImage`, `.deb`, `.tar.gz` / `.tgz` / `.tar.xz` / `.tar.bz2`, `.zip`, or a bare executable.
+- **Download URL**: a direct link to the app's Linux build: an AppImage, `.deb`, `.tar.gz` / `.tgz` / `.tar.xz` / `.tar.bz2`, `.zip`, or a bare program. rehearse identifies the file by its contents, so links without an extension, such as `https://example.com/download?get=linux`, work too. A link to a download *page* doesn't: rehearse then stops with an error that lists the download links it found on the page.
 - **Program to run** (optional): the path of the program inside the download, e.g. `bin/myapp`. rehearse usually finds it: an AppImage's `AppRun`, the program named in a `.desktop` file, or the only executable near the top of the archive. You can also give a program that's already in the sandbox and leave the download URL empty.
 
 In a storyboard file:
@@ -20,6 +20,27 @@ app:
 ```
 
 Downloads are cached in the sandbox by URL, so recording again doesn't download again. A new version needs a new URL (most release URLs contain the version).
+
+## Apps built for another CPU (x64 apps on Apple Silicon)
+
+The sandbox runs on your machine's CPU. Most Linux apps are built only for x64 (`x86_64`, `amd64`), so on an Apple Silicon Mac or another ARM machine rehearse stops with "the app is built for x86_64, but the sandbox runs on arm64". To run it anyway, run the sandbox as x64 through emulation:
+
+1. On a Mac with Colima, turn on Rosetta, which is far faster than the default emulator (this restarts your containers):
+
+   ```sh
+   colima stop
+   colima start --vm-type vz --vz-rosetta
+   ```
+
+   Docker Desktop: enable "Use Rosetta for x86_64/amd64 emulation on Apple Silicon" in Settings, General.
+
+2. Add `SANDBOX_PLATFORM=linux/amd64` to `.env` and rebuild the sandbox:
+
+   ```sh
+   docker compose up -d --build sandbox
+   ```
+
+Web demos keep working in an x64 sandbox, a little slower. To go back, remove the line and run the same command.
 
 ## How the agent sees the app
 

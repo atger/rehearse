@@ -81,7 +81,10 @@ func TestRenderWithFFmpeg(t *testing.T) {
 		out := filepath.Join(dir, "out-"+strings.ReplaceAll(aspect, ":", "x")+".mp4")
 		err := Run(context.Background(), Spec{
 			Input: in, Output: out, ScreenW: 1920, ScreenH: 1080, Aspect: aspect, Zoom: 1.6,
-			Events:   []Event{{AtMS: 800, EndMS: 1000, X: 1500, Y: 200, Point: true}},
+			Events: []Event{
+				{AtMS: 800, EndMS: 1000, ClickMS: 950, X: 1500, Y: 200, Point: true},
+				{AtMS: 2000, EndMS: 2300, ClickMS: 2200, X: 20, Y: 1070, Point: true}, // a ring at the edge
+			},
 			Clips:    []Clip{{Path: voice, AtMS: 800, DurMS: 1000, Text: "Click here, it's easy: really."}},
 			Captions: hasLibass, DurationMS: 4000, WorkDir: filepath.Join(dir, "work-"+aspect[:1]),
 		})

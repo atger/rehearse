@@ -116,3 +116,45 @@ func (c *Client) Step(ctx context.Context, goal string, history []agent.Step, ob
 	}
 	return nil, fmt.Errorf("Claude did not call %s (stop reason %s)", toolName, resp.StopReason)
 }
+
+// Ask sends one text question and returns the JSON answer, given as the
+// input of a tool Claude must call.
+func (c *Client) Ask(ctx context.Context, system, user string, schema map[string]any) (string, error) {
+	var required []string
+	if r, ok := schema["required"].([]string); ok {
+		required = r
+	}
+	tool := anthropic.BetaToolParam{
+		Name:        "answer",
+		Description: anthropic.String("Give your answer."),
+		InputSchema: anthropic.BetaToolInputSchemaParam{Properties: schema["properties"], Required: required},
+	}
+	params := anthropic.BetaMessageNewParams{
+		Model:     c.Model,
+		MaxTokens: 8000,
+		System:    []anthropic.BetaTextBlockParam{{Text: system + "\nAlways answer by calling the answer tool exactly once."}},
+		Tools:     []anthropic.BetaToolUnionParam{{OfTool: &tool}},
+		Messages:  []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(user))},
+	}
+	if fallbackModels[c.Model] {
+		params.Betas = []anthropic.AnthropicBeta{anthropic.AnthropicBetaServerSideFallback2026_07_01}
+		params.Fallbacks = anthropic.BetaFallbacksParamOfDefault()
+	}
+	resp, err := c.api.Beta.Messages.New(ctx, params)
+	if err != nil {
+		if apiErr, ok := errors.AsType[*anthropic.Error](err); ok {
+			return "", &agent.ServiceError{Status: apiErr.StatusCode, Err: err}
+		}
+		return "", err
+	}
+	if resp.StopReason == anthropic.BetaStopReasonRefusal {
+		return "", errors.New("Claude declined this request")
+	}
+	for _, block := range resp.Content {
+		if tu, ok := block.AsAny().(anthropic.BetaToolUseBlock); ok && tu.Name == "answer" {
+			raw, err := json.Marshal(tu.Input)
+			return string(raw), err
+		}
+	}
+	return "", fmt.Errorf("Claude did not answer (stop reason %s)", resp.StopReason)
+}

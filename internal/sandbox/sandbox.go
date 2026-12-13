@@ -39,6 +39,8 @@ type Target struct {
 	Y        int    `json:"y"`
 	AtMS     int    `json:"at_ms,omitempty"`
 	EndMS    int    `json:"end_ms,omitempty"`
+	// ClickMS is when the mouse button went down (0: no click).
+	ClickMS int `json:"click_ms,omitempty"`
 }
 
 // ActionError is a failed action, reported by the sandbox (element not
@@ -116,6 +118,7 @@ func (c *Client) Act(ctx context.Context, a agent.Action, human bool) (Target, e
 		Target *Target `json:"target"`
 		AtMS   int     `json:"at_ms"`
 		EndMS  int     `json:"end_ms"`
+		Click  int     `json:"click_ms"`
 	}
 	err := c.call(ctx, http.MethodPost, "/session/act", map[string]any{"action": a, "human": human}, &out)
 	if err != nil {
@@ -125,7 +128,7 @@ func (c *Client) Act(ctx context.Context, a agent.Action, human bool) (Target, e
 	if out.Target != nil {
 		t = *out.Target
 	}
-	t.AtMS, t.EndMS = out.AtMS, out.EndMS
+	t.AtMS, t.EndMS, t.ClickMS = out.AtMS, out.EndMS, out.Click
 	return t, nil
 }
 

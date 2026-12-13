@@ -18,14 +18,20 @@ INTERACTIVE = {
 MAX = 400
 
 
-def text_of(node):
+def text_of(node, tail=False):
+    """The element's text; with tail, the last lines (terminal output)."""
     try:
         t = node.get_text_iface()
-        if t is not None:
+        if t is None:
+            return ""
+        if not tail:
             return Atspi.Text.get_text(t, 0, 200) or ""
+        n = Atspi.Text.get_character_count(t)
+        text = Atspi.Text.get_text(t, max(0, n - 4000), n) or ""
+        lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+        return "\n".join(lines[-12:])
     except Exception:
-        pass
-    return ""
+        return ""
 
 
 def main():
@@ -54,6 +60,9 @@ def main():
                 item = {"role": role, "name": name.strip()[:80], "x": ext.x, "y": ext.y, "w": ext.width, "h": ext.height}
                 if role in ("text", "entry", "password text", "combo box", "spin button"):
                     item["value"] = "" if role == "password text" else text_of(node)[:40]
+                elif role == "terminal":
+                    # The last lines, so the agent can read command output.
+                    item["value"] = text_of(node, tail=True)[-1500:]
                 if states.contains(Atspi.StateType.CHECKABLE):
                     item["checked"] = states.contains(Atspi.StateType.CHECKED)
                 if not states.contains(Atspi.StateType.ENABLED):

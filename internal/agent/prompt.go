@@ -27,6 +27,7 @@ Rules:
 - Give every action a short label naming its target, e.g. "New invoice button".
 - Write a one-sentence narration for each action, as a friendly product expert speaking to a new user.
 - Type realistic sample data, never real personal data.
+- For something slow (a download, an install, an app starting), add a wait action whose text is a short piece of text that appears on screen when it's done, such as a line of terminal output, a button or a window title. It waits until that text appears. Leave text empty for a short fixed pause.
 - When the goal is fully shown on screen, return a single action of kind "done".`
 
 // ActionsSchema is the JSON schema for the model's answer.
@@ -60,14 +61,12 @@ var ActionsSchema = map[string]any{
 	},
 }
 
+// ComputerNotes tell the model about computer mode (installation videos).
+const ComputerNotes = `You are on a freshly installed Linux computer (Ubuntu with the Xfce desktop), as a new user would be. Nothing is installed except Firefox, a file manager and a terminal; the panel at the top has the Applications menu and open windows. Downloads go to ~/Downloads; after clicking a download link, wait for the text "Completed" (Firefox's downloads panel) before using the file. sudo works without a password. To install a downloaded .deb file, open Terminal Emulator from the Applications menu, click into it, and run: sudo apt install -y ~/Downloads/*.deb (the wildcard matches the real file name). After the install command, wait until a line such as "Setting up" appears. If the terminal shows an error, read it and fix the command. Then start the app from the Applications menu or by typing its command in the terminal followed by " &".`
+
 // ParseActions decodes and validates the model's JSON answer.
 func ParseActions(content string) ([]Action, error) {
-	content = strings.TrimSpace(content)
-	// Some servers wrap JSON in a Markdown fence even in JSON mode.
-	content = strings.TrimPrefix(content, "```json")
-	content = strings.TrimPrefix(content, "```")
-	content = strings.TrimSuffix(content, "```")
-
+	content = StripFence(content)
 	var out struct {
 		Actions []Action `json:"actions"`
 	}
@@ -77,12 +76,28 @@ func ParseActions(content string) ([]Action, error) {
 	if len(out.Actions) == 0 {
 		return nil, errors.New("model returned no actions")
 	}
+	for i := range out.Actions {
+		// Models often write "0" for "no element"; IDs start at 1.
+		if strings.TrimSpace(out.Actions[i].ElementID) == "0" {
+			out.Actions[i].ElementID = ""
+		}
+	}
 	for i, a := range out.Actions {
 		if err := a.Validate(); err != nil {
 			return nil, fmt.Errorf("action %d: %w", i, err)
 		}
 	}
 	return out.Actions, nil
+}
+
+// StripFence removes the Markdown code fence some servers wrap JSON in, even
+// in JSON mode.
+func StripFence(content string) string {
+	content = strings.TrimSpace(content)
+	content = strings.TrimPrefix(content, "```json")
+	content = strings.TrimPrefix(content, "```")
+	content = strings.TrimSuffix(content, "```")
+	return strings.TrimSpace(content)
 }
 
 // UserText describes the goal, recent steps, page and UI elements. The

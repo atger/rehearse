@@ -12,14 +12,18 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 
+mkdir -p -m 0700 "${XDG_RUNTIME_DIR:-/tmp/runtime-$(id -un)}"
+
 # A session bus and the accessibility bus, so desktop apps expose their UI.
 eval "$(dbus-launch --sh-syntax)"
 export DBUS_SESSION_BUS_ADDRESS
 # Detached, so "wait -n" below only watches the essential processes.
 ( /usr/libexec/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 & )
 
-# An arrow pointer instead of X's default cross.
-xsetroot -cursor_name left_ptr 2>/dev/null || true
+# A large arrow pointer instead of X's default cross, for the desktop and
+# any window that doesn't set its own.
+xsetroot -xcf "/usr/share/icons/${XCURSOR_THEME:-DMZ-White}/cursors/left_ptr" "${XCURSOR_SIZE:-48}" 2>/dev/null \
+  || xsetroot -cursor_name left_ptr 2>/dev/null || true
 
 # No window manager: Chromium's window then covers the whole display, so the
 # recording shows only the app.

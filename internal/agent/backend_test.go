@@ -114,3 +114,10 @@ func TestActionValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestParseActionsZeroElement(t *testing.T) {
+	acts, err := ParseActions(`{"actions":[{"kind":"key","element_id":"0","label":"","x":0,"y":0,"text":"Enter","narration":""}]}`)
+	if err != nil || acts[0].ElementID != "" {
+		t.Fatalf("element_id 0 should mean none: %+v %v", acts, err)
+	}
+}

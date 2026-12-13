@@ -108,6 +108,39 @@ func (c *Client) Step(ctx context.Context, goal string, history []agent.Step, ob
 	return agent.ParseActions(resp.Choices[0].Message.Content)
 }
 
+// Ask sends one text question and returns the JSON answer.
+func (c *Client) Ask(ctx context.Context, system, user string, schema map[string]any) (string, error) {
+	if c.Model == "" {
+		return "", errors.New("no model name configured (set PLANNER_MODEL)")
+	}
+	body := chatRequest{
+		Model:    c.Model,
+		Messages: []message{{Role: "system", Content: system}, {Role: "user", Content: user}},
+		ResponseFormat: &responseFormat{
+			Type:       "json_schema",
+			JSONSchema: jsonSchema{Name: "answer", Strict: true, Schema: schema},
+		},
+	}
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/chat/completions", bytes.NewReader(buf))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.auth(req)
+	var resp chatResponse
+	if err := c.do(req, &resp); err != nil {
+		return "", err
+	}
+	if len(resp.Choices) == 0 {
+		return "", errors.New("model returned no choices")
+	}
+	return agent.StripFence(resp.Choices[0].Message.Content), nil
+}
+
 func userContent(goal string, history []agent.Step, obs agent.Observation) []contentPart {
 	parts := []contentPart{{Type: "text", Text: agent.UserText(goal, history, obs)}}
 	if len(obs.Screenshot) > 0 {

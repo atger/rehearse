@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -124,6 +125,19 @@ CREATE INDEX demos_status ON demos(status, id);
 `,
 	// 3: desktop apps: the program to launch after installing the download.
 	`ALTER TABLE apps ADD COLUMN launch TEXT NOT NULL DEFAULT '';`,
+	// 4: the chat about each demo: the request that started it, what the
+	// agent understood, and later edits.
+	`
+CREATE TABLE messages (
+  id         INTEGER PRIMARY KEY,
+  demo_id    INTEGER NOT NULL REFERENCES demos(id) ON DELETE CASCADE,
+  role       TEXT NOT NULL,                    -- user | assistant
+  text       TEXT NOT NULL,
+  data       TEXT NOT NULL DEFAULT '',         -- JSON details, e.g. the brief
+  created_at TEXT NOT NULL
+);
+CREATE INDEX messages_demo ON messages(demo_id, id);
+`,
 }
 
 // Demo statuses. A demo moves through them in this order; any step can end
@@ -488,4 +502,52 @@ func (s *Store) SetStoryboard(ctx context.Context, id int64, path, status string
 		`UPDATE demos SET storyboard_path = ?, status = ?, error = '', progress = '', updated_at = ? WHERE id = ?`,
 		path, status, now(), id)
 	return err
+}
+
+// Message is one line of the chat about a demo.
+type Message struct {
+	ID     int64  `json:"id"`
+	DemoID int64  `json:"demo_id"`
+	Role   string `json:"role"` // user | assistant
+	Text   string `json:"text"`
+	// Data is optional JSON shown with the message (what was understood,
+	// what was changed).
+	Data      json.RawMessage `json:"data,omitempty"`
+	CreatedAt string          `json:"created_at"`
+}
+
+// AddMessage appends a chat message to a demo.
+func (s *Store) AddMessage(ctx context.Context, m Message) (Message, error) {
+	m.CreatedAt = now()
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO messages (demo_id, role, text, data, created_at) VALUES (?, ?, ?, ?, ?)`,
+		m.DemoID, m.Role, m.Text, string(m.Data), m.CreatedAt)
+	if err != nil {
+		return Message{}, err
+	}
+	m.ID, err = res.LastInsertId()
+	return m, err
+}
+
+// ListMessages returns a demo's chat, oldest first.
+func (s *Store) ListMessages(ctx context.Context, demoID int64) ([]Message, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, demo_id, role, text, data, created_at FROM messages WHERE demo_id = ? ORDER BY id`, demoID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Message{}
+	for rows.Next() {
+		var m Message
+		var data string
+		if err := rows.Scan(&m.ID, &m.DemoID, &m.Role, &m.Text, &data, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		if data != "" {
+			m.Data = json.RawMessage(data)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
 }

@@ -58,6 +58,10 @@ type Config struct {
 	TTSAPIKey string
 	// TTSVoice is the default narration voice; storyboards can override it.
 	TTSVoice string
+	// TTSProvider picks the narration service: "gemini", "openai" (the
+	// server at TTSBaseURL), "off", or "" for automatic (TTSBaseURL if set,
+	// else Gemini if GEMINI_API_KEY is set).
+	TTSProvider string
 
 	// InContainer is true inside the Docker image, where the app listens on
 	// 0.0.0.0 and Compose publishes the port on 127.0.0.1 only.
@@ -98,6 +102,7 @@ func FromLookup(lookup func(string) (string, bool)) Config {
 		LiveViewURL:       get("LIVE_VIEW_URL", "http://localhost:6080/vnc.html"),
 		TTSAPIKey:         get("TTS_API_KEY", ""),
 		TTSVoice:          get("TTS_VOICE", ""),
+		TTSProvider:       strings.ToLower(get("TTS_PROVIDER", "")),
 		InContainer:       get("REHEARSE_IN_CONTAINER", "") == "1",
 	}
 }

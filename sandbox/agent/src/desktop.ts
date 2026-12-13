@@ -7,7 +7,21 @@ import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { tmpdir } from "node:os";
 import { platform, type Element } from "./platform.js";
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, chmodSync, rmSync, renameSync } from "node:fs";
+import {
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+  statSync,
+  chmodSync,
+  rmSync,
+  renameSync,
+  openSync,
+  readSync,
+  closeSync,
+} from "node:fs";
 import { join, dirname, basename } from "node:path";
 import { promisify } from "node:util";
 import { Readable } from "node:stream";
@@ -22,18 +36,140 @@ let proc: ChildProcess | undefined;
 let output = ""; // the app's recent stdout/stderr, for error messages
 let elements: Element[] = [];
 
-// download fetches the installer into a per-URL folder (cached).
-async function download(url: string): Promise<string> {
+// Kind is what a download turned out to be, judged by its first bytes
+// rather than its name: download links often have no extension
+// ("/download?get=linux").
+export type Kind = "appimage" | "elf" | "deb" | "tar" | "zip" | "msi" | "exe" | "script";
+
+const hostArch = process.arch === "x64" ? "x86_64" : process.arch === "arm64" ? "arm64" : process.arch;
+
+// elfArch reads the CPU type from an ELF header.
+function elfArch(head: Buffer): string {
+  const machine = head.readUInt16LE(18);
+  return machine === 0x3e ? "x86_64" : machine === 0xb7 ? "arm64" : machine === 0x03 ? "x86" : `ELF machine ${machine}`;
+}
+
+// sniff identifies a download. It throws a helpful error for web pages
+// and macOS-only downloads.
+export function sniff(head: Buffer, pageURL: string): { kind: Kind; arch?: string } {
+  const text = head.subarray(0, 512).toString("latin1").trimStart().toLowerCase();
+  if (text.startsWith("<!doctype html") || text.startsWith("<html") || text.startsWith("<head") || text.startsWith("<?xml")) {
+    throw new WebPageError(pageURL);
+  }
+  if (head.length >= 20 && head.readUInt32BE(0) === 0x7f454c46) {
+    // AppImages (type 2) mark byte 8-10 with "AI\x02".
+    const appimage = head[8] === 0x41 && head[9] === 0x49 && head[10] === 0x02;
+    return { kind: appimage ? "appimage" : "elf", arch: elfArch(head) };
+  }
+  if (head.subarray(0, 21).toString("latin1") === "!<arch>\ndebian-binary") return { kind: "deb" };
+  if (head[0] === 0x1f && head[1] === 0x8b) return { kind: "tar" }; // gzip
+  if (head.subarray(0, 6).equals(Buffer.from([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]))) return { kind: "tar" }; // xz
+  if (head.subarray(0, 3).toString("latin1") === "BZh") return { kind: "tar" };
+  if (head.length > 262 && head.subarray(257, 262).toString("latin1") === "ustar") return { kind: "tar" };
+  if (head.subarray(0, 4).toString("latin1") === "PK\x03\x04") return { kind: "zip" };
+  if (head.readUInt32BE(0) === 0xd0cf11e0) return { kind: "msi" };
+  if (head.subarray(0, 2).toString("latin1") === "MZ") return { kind: "exe" };
+  if (head.subarray(0, 4).toString("latin1") === "xar!") {
+    throw new Error("this is a macOS installer (.pkg); rehearse runs Linux and Windows apps: use the Linux download link instead");
+  }
+  if (text.startsWith("#!")) return { kind: "script" };
+  throw new Error(
+    "the download isn't an app rehearse recognises (AppImage, .deb, .tar.gz, .zip, a Linux program, or on Windows .exe/.msi); " +
+      "a macOS .dmg won't work: use the Linux download link",
+  );
+}
+
+// WebPageError means the URL served a web page, usually a download page
+// with buttons, instead of the app itself.
+export class WebPageError extends Error {
+  links: string[] = [];
+  constructor(public pageURL: string) {
+    super("");
+    this.update();
+  }
+  update() {
+    this.message =
+      `${this.pageURL} is a web page, not an app download. Use the direct link to the Linux build ` +
+      `(an .AppImage, .deb or .tar.gz)` +
+      (this.links.length ? `. Links on that page that look like downloads: ${this.links.join(", ")}` : "");
+  }
+}
+
+// downloadLinks pulls likely Linux download links out of a page.
+function downloadLinks(html: string, base: string): string[] {
+  const out = new Set<string>();
+  for (const m of html.matchAll(/href\s*=\s*["']([^"']+)["']/gi)) {
+    const href = m[1].replace(/&amp;/g, "&");
+    if (!/(linux|appimage|\.deb\b|\.rpm\b|\.tar\.(gz|xz|bz2)|\.tgz|[?&](get|os|platform)=)/i.test(href)) continue;
+    if (/(mac|darwin|osx|dmg|win|exe|msi|pkg)/i.test(href)) continue;
+    try {
+      out.add(new URL(href, base).href);
+    } catch {
+      // not a URL
+    }
+  }
+  return [...out].slice(0, 6);
+}
+
+export class ArchError extends Error {}
+
+// checkArch fails early, with advice, when the app is built for another CPU.
+export function checkArch(appArch: string | undefined, host = hostArch): void {
+  if (!appArch || appArch === host || appArch === "all") return;
+  const fix =
+    host === "arm64" && appArch === "x86_64"
+      ? " This machine (Apple Silicon, or another ARM computer) can run it through emulation: set SANDBOX_PLATFORM=linux/amd64 in .env " +
+        "and run `docker compose up -d --build sandbox`. On a Mac with Colima, start Colima with --vz-rosetta first so emulation is fast. " +
+        "Or use an arm64 build of the app if there is one."
+      : " Use a build of the app for " + host + ".";
+  throw new ArchError(`the app is built for ${appArch}, but the sandbox runs on ${host}.` + fix);
+}
+
+const debArch = (a: string) => (a === "amd64" ? "x86_64" : a === "arm64" ? "arm64" : a === "i386" ? "x86" : a);
+
+// download fetches the app into a per-URL folder (cached) and identifies it.
+async function download(url: string): Promise<{ file: string; kind: Kind; arch?: string }> {
   const dir = join(appsDir, createHash("sha256").update(url).digest("hex").slice(0, 16));
-  const name = basename(new URL(url).pathname) || "app";
-  const file = join(dir, name);
-  if (existsSync(file)) return file;
+  const meta = join(dir, "download.json");
+  if (existsSync(meta)) {
+    const m = JSON.parse(readFileSync(meta, "utf8"));
+    if (existsSync(m.file)) return m;
+  }
+  rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   const res = await fetch(url, { redirect: "follow" });
   if (!res.ok || !res.body) throw new Error(`download failed: ${res.status} ${res.statusText}`);
+  // The name, for messages and for programs that care: from the server's
+  // Content-Disposition, else the final URL after redirects.
+  const disposition = res.headers.get("content-disposition") ?? "";
+  const named = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i)?.[1];
+  const name = basename(decodeURIComponent(named ?? new URL(res.url || url).pathname)) || "app";
+  const file = join(dir, name.replace(/[^\w.+-]/g, "_"));
   await pipeline(Readable.fromWeb(res.body as never), createWriteStream(file + ".part"));
   renameSync(file + ".part", file);
-  return file;
+
+  const head = Buffer.alloc(4096);
+  const fd = openSync(file, "r");
+  const n = readSync(fd, head, 0, head.length, 0);
+  closeSync(fd);
+  let info: { kind: Kind; arch?: string };
+  try {
+    info = sniff(head.subarray(0, n), url);
+  } catch (e) {
+    if (e instanceof WebPageError) {
+      e.links = downloadLinks(readFileSync(file, "latin1").slice(0, 2 << 20), res.url || url);
+      e.update();
+    }
+    rmSync(dir, { recursive: true, force: true }); // don't cache a bad download
+    throw e;
+  }
+  if (info.kind === "deb" && !windows) {
+    const { stdout } = await run("dpkg-deb", ["-f", file, "Architecture"]);
+    info.arch = debArch(stdout.trim());
+  }
+  const result = { file, ...info };
+  writeFileSync(meta, JSON.stringify(result));
+  return result;
 }
 
 // macOS archives carry "._name" metadata files and __MACOSX folders.
@@ -85,39 +221,68 @@ function findLaunch(root: string, hint?: string): string {
   throw new Error("can't tell which program to run; set the launch command for this app");
 }
 
+// appImageOffset finds where an AppImage's filesystem starts: right after
+// the ELF runtime, at the end of its section header table.
+export function appImageOffset(file: string): number {
+  const h = Buffer.alloc(64);
+  const fd = openSync(file, "r");
+  readSync(fd, h, 0, 64, 0);
+  closeSync(fd);
+  if (h[4] === 2) {
+    // 64-bit
+    return Number(h.readBigUInt64LE(0x28)) + h.readUInt16LE(0x3a) * h.readUInt16LE(0x3c);
+  }
+  return h.readUInt32LE(0x20) + h.readUInt16LE(0x2e) * h.readUInt16LE(0x30);
+}
+
 // install unpacks the download and returns the program to run.
-async function install(file: string, launch?: string): Promise<string> {
+async function install(file: string, kind: Kind, launch?: string): Promise<string> {
   const root = join(dirname(file), "root");
   rmSync(root, { recursive: true, force: true });
   mkdirSync(root, { recursive: true });
-  const lower = file.toLowerCase();
-  if (lower.endsWith(".msi")) {
-    // Installs silently; the app lands in Program Files, so say what to run.
-    await run("msiexec", ["/i", file, "/qn", "/norestart"], { timeout: 15 * 60_000 });
-    if (!launch) throw new Error("an .msi installs the app but doesn't say what to run; set the launch command");
-    return findLaunch(root, launch);
-  }
-  if (windows && lower.endsWith(".exe")) {
-    // A portable app, or an installer the agent clicks through.
-    return file;
-  }
-  if (lower.endsWith(".appimage")) {
-    chmodSync(file, 0o755);
-    // No FUSE in containers: extract instead of mounting.
-    await run(file, ["--appimage-extract"], { cwd: root, maxBuffer: 1 << 26 });
-    return findLaunch(join(root, "squashfs-root"), launch);
-  }
-  if (lower.endsWith(".deb")) {
-    await run("dpkg-deb", ["-x", file, root]);
-  } else if (/\.(tar\.gz|tgz|tar\.xz|tar\.bz2|tar)$/.test(lower)) {
-    await run("tar", ["-xf", file, "-C", root]);
-  } else if (lower.endsWith(".zip")) {
-    // Windows' tar reads zip files.
-    if (windows) await run("tar", ["-xf", file, "-C", root]);
-    else await run("python3", ["-m", "zipfile", "-e", file, root]);
-  } else {
-    chmodSync(file, 0o755);
-    return file; // a bare executable
+  switch (kind) {
+    case "msi":
+      if (!windows) throw new Error("this is a Windows installer (.msi): add the app as a Windows app, or use the Linux download link");
+      // Installs silently; the app lands in Program Files, so say what to run.
+      await run("msiexec", ["/i", file, "/qn", "/norestart"], { timeout: 15 * 60_000 });
+      if (!launch) throw new Error("an .msi installs the app but doesn't say what to run; set the launch command");
+      return findLaunch(root, launch);
+    case "exe":
+      if (!windows) throw new Error("this is a Windows program (.exe): add the app as a Windows app, or use the Linux download link");
+      return file; // a portable app, or an installer the agent clicks through
+    case "appimage":
+      // No FUSE in containers: extract instead of mounting. Unpack the
+      // embedded filesystem directly rather than running the AppImage: its
+      // "AI" marker in the ELF header stops emulators (Rosetta, QEMU) from
+      // recognising it, so an x64 AppImage can't run itself on ARM.
+      try {
+        await run("unsquashfs", ["-q", "-n", "-d", join(root, "squashfs-root"), "-o", String(appImageOffset(file)), file], {
+          maxBuffer: 1 << 26,
+        });
+      } catch (e) {
+        rmSync(join(root, "squashfs-root"), { recursive: true, force: true });
+        chmodSync(file, 0o755);
+        try {
+          await run(file, ["--appimage-extract"], { cwd: root, maxBuffer: 1 << 26 });
+        } catch {
+          throw new Error(`couldn't unpack the AppImage: ${(e as Error).message}`);
+        }
+      }
+      return findLaunch(join(root, "squashfs-root"), launch);
+    case "deb":
+      await run("dpkg-deb", ["-x", file, root]);
+      break;
+    case "tar":
+      await run("tar", ["-xf", file, "-C", root]);
+      break;
+    case "zip":
+      // Windows' tar reads zip files.
+      if (windows) await run("tar", ["-xf", file, "-C", root]);
+      else await run("python3", ["-m", "zipfile", "-e", file, root]);
+      break;
+    default:
+      chmodSync(file, 0o755);
+      return file; // a bare program or script
   }
   return findLaunch(root, launch);
 }
@@ -129,7 +294,17 @@ export async function openDesktop(app: DesktopApp, w: number, h: number): Promis
   await closeDesktop();
   let program: string;
   if (app.url) {
-    program = await install(await download(app.url), app.launch);
+    const d = await download(app.url);
+    checkArch(d.arch);
+    program = await install(d.file, d.kind, app.launch);
+    // Programs inside archives and packages can be built for another CPU too.
+    if (!windows && existsSync(program)) {
+      const head = Buffer.alloc(20);
+      const fd = openSync(program, "r");
+      const n = readSync(fd, head, 0, 20, 0);
+      closeSync(fd);
+      if (n === 20 && head.readUInt32BE(0) === 0x7f454c46) checkArch(elfArch(head));
+    }
   } else if (app.launch) {
     program = app.launch; // a program already in the sandbox
   } else {
@@ -138,7 +313,9 @@ export async function openDesktop(app: DesktopApp, w: number, h: number): Promis
   const args: string[] = [];
   // Electron apps need --no-sandbox in a container.
   if (existsSync(join(dirname(program), "chrome-sandbox")) || existsSync(join(dirname(program), "resources", "app.asar"))) {
-    args.push("--no-sandbox");
+    // --force-renderer-accessibility exposes the page content (buttons,
+    // fields) to AT-SPI; without it only the native menu bar is visible.
+    args.push("--no-sandbox", "--force-renderer-accessibility");
   }
   const parts = program.includes(" ") && !existsSync(program) ? program.split(" ") : [program];
   proc = spawn(parts[0], [...parts.slice(1), ...args], {
@@ -208,6 +385,11 @@ export async function observeDesktop(): Promise<string> {
     .map((e, i) => {
       if (e.role === "heading") return `# ${e.name}`;
       let line = `[${i + 1}] ${e.role} "${e.name}"`;
+      if (e.role === "terminal") {
+        // Terminal output, last lines indented under the element.
+        const out = (e.value ?? "").split("\n").map((l) => "    | " + l).join("\n");
+        return line + ` @(${Math.round(e.x + e.w / 2)},${Math.round(e.y + e.h / 2)})` + (out ? "\n" + out : "");
+      }
       if (e.value !== undefined) line += ` value="${e.value}"`;
       if (e.checked !== undefined) line += e.checked ? " checked" : " unchecked";
       if (e.disabled) line += " disabled";
@@ -226,9 +408,15 @@ export async function locate(elementID?: string, selector?: string): Promise<{ x
   } else if (selector) {
     const m = selector.match(/^role=(.+?)\[name="(.*)"\]$/);
     if (!m) throw Object.assign(new Error(`unsupported desktop selector: ${selector}`), { status: 422 });
-    await observeDesktop();
-    e = elements.find((x) => x.role === m[1] && x.name === JSON.parse(`"${m[2]}"`));
-    if (!e) throw Object.assign(new Error(`element not found: ${selector}`), { status: 422 });
+    const name = JSON.parse(`"${m[2]}"`);
+    // Windows and dialogs can take a moment to appear: retry for a while.
+    for (let i = 0; ; i++) {
+      await observeDesktop();
+      e = elements.find((x) => x.role === m[1] && x.name === name);
+      if (e) break;
+      if (i >= 10) throw Object.assign(new Error(`element not found: ${selector}`), { status: 422 });
+      await sleep(1000);
+    }
   }
   if (!e) throw Object.assign(new Error("no target"), { status: 400 });
   const sel = e.name ? `role=${e.role}[name=${JSON.stringify(e.name)}]` : undefined;

@@ -6,6 +6,10 @@ package render
 import (
 	"context"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +26,9 @@ type Event struct {
 	// one (key presses, navigation), which zoom back out.
 	X, Y  int
 	Point bool
+	// ClickMS is when the mouse button went down at X, Y; 0 for none. A
+	// ring is drawn there so viewers see what was clicked.
+	ClickMS int
 }
 
 // Clip is a narration line that starts at AtMS. Path is its audio file;
@@ -163,6 +170,29 @@ func expr(keys []key, val func(key) float64) string {
 // FilterGraph returns the FFmpeg filter graph for a spec: [v] is the video
 // output and, with narration clips, [a] the audio.
 func FilterGraph(s Spec, captionsFile string) string {
+	return filterGraph(s, captionsFile, false)
+}
+
+// clicks returns the events that clicked somewhere.
+func clicks(events []Event) []Event {
+	var out []Event
+	for _, e := range events {
+		if e.Point && e.ClickMS > 0 {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// ringSize is the click ring image's width and height in pixels.
+const ringSize = 96
+
+// ringTime is how long a click ring shows, in seconds.
+const ringTime = 0.6
+
+// filterGraph builds the graph; with rings, input 1 is the ring image and
+// narration audio starts at input 2.
+func filterGraph(s Spec, captionsFile string, rings bool) string {
 	ow, oh, w0, h0 := outputSize(s.Aspect, s.ScreenW, s.ScreenH)
 	keys := keyframes(s, w0, h0)
 	scale := float64(ow) / w0
@@ -178,7 +208,24 @@ func FilterGraph(s Spec, captionsFile string) string {
 	y := fmt.Sprintf("-clip((%s)*(%s)-%d,0,%d*(%s)-%d)", cy, z, oh/2, s.ScreenH, z, oh)
 	var b strings.Builder
 	fmt.Fprintf(&b, "color=black:s=%dx%d:r=30[bg];", ow, oh)
-	fmt.Fprintf(&b, "[0:v]fps=30,scale=w='2*ceil(%d*(%s)/2)':h='2*ceil(%d*(%s)/2)':eval=frame:flags=bicubic[z];", s.ScreenW, z, s.ScreenH, z)
+	src := "[0:v]fps=30,"
+	if cl := clicks(s.Events); rings && len(cl) > 0 {
+		// One copy of the ring per click, faded in and out at its time,
+		// drawn on the screen before zooming so it zooms with the click.
+		fmt.Fprintf(&b, "[1:v]format=rgba,split=%d", len(cl))
+		for i := range cl {
+			fmt.Fprintf(&b, "[r%d]", i)
+		}
+		b.WriteString(";[0:v]fps=30[s0];")
+		for i, c := range cl {
+			t := float64(c.ClickMS) / 1000
+			fmt.Fprintf(&b, "[r%d]fade=t=in:st=%.3f:d=0.08:alpha=1,fade=t=out:st=%.3f:d=0.3:alpha=1[f%d];", i, t, t+ringTime-0.3, i)
+			fmt.Fprintf(&b, "[s%d][f%d]overlay=x=%d:y=%d:enable='between(t,%.3f,%.3f)':eof_action=pass[s%d];",
+				i, i, c.X-ringSize/2, c.Y-ringSize/2, t, t+ringTime, i+1)
+		}
+		src = fmt.Sprintf("[s%d]", len(cl))
+	}
+	fmt.Fprintf(&b, "%sscale=w='2*ceil(%d*(%s)/2)':h='2*ceil(%d*(%s)/2)':eval=frame:flags=bicubic[z];", src, s.ScreenW, z, s.ScreenH, z)
 	fmt.Fprintf(&b, "[bg][z]overlay=x='%s':y='%s':eval=frame:shortest=1,", x, y)
 	if captionsFile != "" {
 		size := 16
@@ -189,10 +236,14 @@ func FilterGraph(s Spec, captionsFile string) string {
 			escapeFilterPath(captionsFile), size)
 	}
 	b.WriteString("fps=30,format=yuv420p[v]")
+	first := 1
+	if rings && len(clicks(s.Events)) > 0 {
+		first = 2
+	}
 	if audio := audioClips(s.Clips); len(audio) > 0 {
 		var labels strings.Builder
 		for i, c := range audio {
-			fmt.Fprintf(&b, ";[%d:a]aresample=48000,adelay=%d:all=1[n%d]", i+1, c.AtMS, i)
+			fmt.Fprintf(&b, ";[%d:a]aresample=48000,adelay=%d:all=1[n%d]", i+first, c.AtMS, i)
 			fmt.Fprintf(&labels, "[n%d]", i)
 		}
 		fmt.Fprintf(&b, ";%samix=inputs=%d:normalize=0:duration=longest,apad[a]", labels.String(), len(audio))
@@ -257,11 +308,21 @@ func Args(s Spec) ([]string, error) {
 			}
 		}
 	}
+	rings := len(clicks(s.Events)) > 0
 	script := filepath.Join(s.WorkDir, "filter.txt")
-	if err := os.WriteFile(script, []byte(FilterGraph(s, captions)), 0o644); err != nil {
+	if err := os.WriteFile(script, []byte(filterGraph(s, captions, rings)), 0o644); err != nil {
 		return nil, err
 	}
 	args := []string{"-hide_banner", "-loglevel", "error", "-y", "-i", s.Input}
+	if rings {
+		ring := filepath.Join(s.WorkDir, "click.png")
+		if err := writeRing(ring); err != nil {
+			return nil, err
+		}
+		// A still image looped at 30 fps for the whole recording.
+		secs := float64(s.DurationMS)/1000 + 1
+		args = append(args, "-loop", "1", "-framerate", "30", "-t", fmt.Sprintf("%.3f", secs), "-i", ring)
+	}
 	audio := audioClips(s.Clips)
 	for _, c := range audio {
 		args = append(args, "-i", c.Path)
@@ -296,4 +357,41 @@ func lastLines(s string, n int) string {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, " | ")
+}
+
+// writeRing draws the click ring: an indigo ring with thin white edges, so
+// it stands out on light and dark screens, around a faint indigo fill.
+func writeRing(path string) error {
+	img := image.NewNRGBA(image.Rect(0, 0, ringSize, ringSize))
+	c := float64(ringSize) / 2
+	// cover returns how much of the pixel at distance d lies in [r0, r1].
+	cover := func(d, r0, r1 float64) float64 {
+		return math.Max(0, math.Min(1, math.Min(d-r0+0.5, r1-d+0.5)))
+	}
+	ring := color.NRGBA{R: 99, G: 102, B: 241}
+	for y := 0; y < ringSize; y++ {
+		for x := 0; x < ringSize; x++ {
+			d := math.Hypot(float64(x)+0.5-c, float64(y)+0.5-c)
+			col := cover(d, 30, 38)                          // the coloured ring
+			white := cover(d, 38, 40.5) + cover(d, 27.5, 30) // its white edges
+			fill := cover(d, 0, 27.5) * 0.18
+			a := math.Min(1, col+white+fill)
+			if a <= 0 {
+				continue
+			}
+			// Mix colours by coverage: white edges, indigo ring and fill.
+			k := (col + fill) / (col + white + fill)
+			mix := func(v uint8) uint8 { return uint8(float64(v)*k + 255*(1-k)) }
+			img.SetNRGBA(x, y, color.NRGBA{R: mix(ring.R), G: mix(ring.G), B: mix(ring.B), A: uint8(a * 255)})
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }
