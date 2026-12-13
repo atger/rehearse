@@ -16,7 +16,7 @@ func TestLoadExample(t *testing.T) {
 	if len(sb.Steps) != 5 {
 		t.Fatalf("steps = %d, want 5", len(sb.Steps))
 	}
-	if sb.Steps[1].Kind != agent.Click || sb.Steps[1].ElementID != "btn-new-invoice" {
+	if sb.Steps[1].Kind != agent.Click || sb.Steps[1].Selector != `role=button[name="New invoice"]` {
 		t.Errorf("step 2 = %+v", sb.Steps[1])
 	}
 	if sb.Steps[3].PauseMS != 1500 {

@@ -5,3 +5,5 @@ data
 web/node_modules
 web/dist
 internal/webui/dist/*
+sandbox/agent/node_modules
+sandbox/agent/dist

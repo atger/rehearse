@@ -3,7 +3,8 @@
 # Docker restarts it.
 set -euo pipefail
 
-Xvfb "$DISPLAY" -screen 0 "${SCREEN_SIZE}x24" -nolisten tcp &
+# xkbcomp warnings about unknown keysyms are harmless; keep them out of the logs.
+Xvfb "$DISPLAY" -screen 0 "${SCREEN_SIZE}x24" -nolisten tcp 2>/dev/null &
 
 # Wait for the display to be ready.
 for _ in $(seq 50); do
@@ -11,11 +12,20 @@ for _ in $(seq 50); do
   sleep 0.1
 done
 
-fluxbox >/dev/null 2>&1 &
+# A session bus and the accessibility bus, so desktop apps expose their UI.
+eval "$(dbus-launch --sh-syntax)"
+export DBUS_SESSION_BUS_ADDRESS
+# Detached, so "wait -n" below only watches the essential processes.
+( /usr/libexec/at-spi-bus-launcher --launch-immediately >/dev/null 2>&1 & )
+
+# An arrow pointer instead of X's default cross.
+xsetroot -cursor_name left_ptr 2>/dev/null || true
+
+# No window manager: Chromium's window then covers the whole display, so the
+# recording shows only the app.
 # VNC listens on localhost only; noVNC (websockify) is the only way in.
 x11vnc -display "$DISPLAY" -forever -shared -nopw -localhost -rfbport 5900 -quiet &
 websockify --web /usr/share/novnc 6080 localhost:5900 >/dev/null 2>&1 &
-playwright run-server --port 3000 --host 0.0.0.0 &
-rehearse-sandbox &
+node /opt/rehearse-sandbox/dist/server.js &
 
 wait -n

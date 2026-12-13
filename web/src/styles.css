@@ -29,10 +29,39 @@ body {
   margin: 0;
 }
 
+nav {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  padding: 0.75rem 1.25rem;
+  border-bottom: 1px solid var(--line);
+}
+nav a {
+  color: var(--muted);
+  text-decoration: none;
+}
+nav a.active,
+nav a.brand {
+  color: var(--fg);
+}
+nav a.brand {
+  font-weight: 700;
+  font-size: 1.15rem;
+}
+
 main {
-  max-width: 56rem;
+  max-width: 64rem;
   margin: 0 auto;
-  padding: 2rem 1.25rem 4rem;
+  padding: 1.5rem 1.25rem 4rem;
+}
+
+a {
+  color: var(--accent);
+}
+
+footer {
+  text-align: center;
+  padding-bottom: 2rem;
 }
 
 h1 {
@@ -53,7 +82,7 @@ h2 {
   color: var(--bad);
 }
 
-section.setup {
+.panel {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -168,7 +197,203 @@ td {
   color: var(--bad);
 }
 
-footer {
-  margin-top: 3rem;
+
+
+.small {
   font-size: 0.85rem;
+}
+.warning {
+  color: #b7791f;
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  margin-bottom: 1rem;
+}
+.stack label,
+.options label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.options label.check {
+  flex-direction: row;
+  align-items: center;
+}
+textarea {
+  font: inherit;
+  padding: 0.45rem 0.7rem;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  resize: vertical;
+}
+button.secondary,
+a.button.secondary {
+  background: var(--panel);
+  color: var(--fg);
+  border-color: var(--line);
+}
+button.danger {
+  background: transparent;
+  color: var(--bad);
+  border-color: var(--line);
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+a.button {
+  display: inline-block;
+  padding: 0.45rem 0.7rem;
+  border-radius: 6px;
+  background: var(--accent);
+  color: white;
+  text-decoration: none;
+}
+.link-button {
+  background: none;
+  border: none;
+  color: var(--accent);
+  padding: 0;
+  margin: 0;
+  text-decoration: underline;
+}
+label.link {
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+}
+fieldset {
+  border: none;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+fieldset.options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+  align-items: end;
+  margin-bottom: 1rem;
+}
+tr.clickable {
+  cursor: pointer;
+}
+tr.clickable:hover {
+  background: var(--panel);
+}
+.badge.needs_review {
+  color: var(--accent);
+}
+.spinner {
+  display: inline-block;
+  width: 0.8rem;
+  height: 0.8rem;
+  border: 2px solid var(--line);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+  vertical-align: middle;
+  margin-right: 0.4rem;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+iframe.live,
+video.video {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #000;
+}
+ol.steps {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+ol.steps > li {
+  display: grid;
+  grid-template-columns: 16rem 1fr;
+  gap: 1rem;
+  padding: 1rem 0;
+  border-bottom: 1px solid var(--line);
+}
+@media (max-width: 40rem) {
+  ol.steps > li {
+    grid-template-columns: 1fr;
+  }
+}
+.shot a {
+  position: relative;
+  display: block;
+}
+.shot img {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  display: block;
+}
+.shot .marker {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border-radius: 50%;
+  border: 2px solid #ff3b30;
+  background: rgba(255, 59, 48, 0.25);
+}
+.noshot {
+  aspect-ratio: 16 / 9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px dashed var(--line);
+  border-radius: 6px;
+}
+.step-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.step-fields .tools button {
+  padding: 0.2rem 0.5rem;
+  font-size: 0.85rem;
+}
+.done-step .step-fields textarea {
+  display: none;
+}
+.mono {
+  font-family: ui-monospace, monospace;
+  font-size: 0.85rem;
+}
+input.num {
+  width: 6.5rem;
+}
+.actions {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.75rem 0;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+  margin-top: 1rem;
+}
+h1 {
+  margin: 0.25rem 0;
 }

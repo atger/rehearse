@@ -80,7 +80,7 @@ func TestStepRejectsInvalidActions(t *testing.T) {
 }
 
 func TestParseActionsFenced(t *testing.T) {
-	acts, err := parseActions("```json\n{\"actions\":[{\"kind\":\"done\"}]}\n```")
+	acts, err := agent.ParseActions("```json\n{\"actions\":[{\"kind\":\"done\"}]}\n```")
 	if err != nil || len(acts) != 1 || acts[0].Kind != agent.Done {
 		t.Fatalf("got %+v, %v", acts, err)
 	}

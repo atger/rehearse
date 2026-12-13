@@ -2,38 +2,49 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/atger/rehearse/internal/agent"
-	"github.com/atger/rehearse/internal/agent/claude"
-	"github.com/atger/rehearse/internal/agent/gemini"
-	"github.com/atger/rehearse/internal/agent/openai"
 	"github.com/atger/rehearse/internal/config"
+	"github.com/atger/rehearse/internal/jobs"
+	"github.com/atger/rehearse/internal/models"
+	"github.com/atger/rehearse/internal/settings"
 	"github.com/atger/rehearse/internal/store"
+	"github.com/atger/rehearse/internal/storyboard"
 	"github.com/atger/rehearse/internal/version"
 	"github.com/atger/rehearse/internal/webui"
 )
 
+// Waker is told when a demo is queued (the job worker).
+type Waker interface{ Wake() }
+
 // Server holds the app's dependencies.
 type Server struct {
-	cfg   config.Config
-	store *store.Store
-	log   *slog.Logger
-	http  *http.Client
+	cfg      config.Config
+	store    *store.Store
+	settings *settings.Manager
+	worker   Waker
+	log      *slog.Logger
+	http     *http.Client
 }
 
-// New returns a Server.
-func New(cfg config.Config, st *store.Store, log *slog.Logger) *Server {
-	return &Server{cfg: cfg, store: st, log: log, http: &http.Client{Timeout: 3 * time.Second}}
+// New returns a Server. worker may be nil (tests).
+func New(cfg config.Config, st *store.Store, set *settings.Manager, worker Waker, log *slog.Logger) *Server {
+	return &Server{cfg: cfg, store: st, settings: set, worker: worker, log: log, http: &http.Client{Timeout: 3 * time.Second}}
 }
 
 // Handler returns the root HTTP handler.
@@ -43,11 +54,36 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("GET /api/status", s.status)
+
+	mux.HandleFunc("GET /api/settings", s.getSettings)
+	mux.HandleFunc("PUT /api/settings/planner", s.putConnection(s.settings.SetPlanner))
+	mux.HandleFunc("DELETE /api/settings/planner", s.deleteConnection(s.settings.SetPlanner))
+	mux.HandleFunc("PUT /api/settings/speech", s.putConnection(s.settings.SetSpeech))
+	mux.HandleFunc("DELETE /api/settings/speech", s.deleteConnection(s.settings.SetSpeech))
 	mux.HandleFunc("POST /api/models/test", s.testModel)
+	mux.HandleFunc("POST /api/speech/test", s.testSpeech)
+
 	mux.HandleFunc("GET /api/apps", s.listApps)
 	mux.HandleFunc("POST /api/apps", s.createApp)
+	mux.HandleFunc("PUT /api/apps/{id}", s.updateApp)
+	mux.HandleFunc("DELETE /api/apps/{id}", s.deleteApp)
+
 	mux.HandleFunc("GET /api/demos", s.listDemos)
 	mux.HandleFunc("POST /api/demos", s.createDemo)
+	mux.HandleFunc("POST /api/demos/import", s.importDemo)
+	mux.HandleFunc("GET /api/demos/{id}", s.getDemo)
+	mux.HandleFunc("DELETE /api/demos/{id}", s.deleteDemo)
+	mux.HandleFunc("GET /api/demos/{id}/storyboard", s.getStoryboard)
+	mux.HandleFunc("PUT /api/demos/{id}/storyboard", s.putStoryboard)
+	mux.HandleFunc("GET /api/demos/{id}/storyboard.yaml", s.downloadStoryboard)
+	mux.HandleFunc("POST /api/demos/{id}/approve", s.transition(store.StatusRecordQueued,
+		store.StatusNeedsReview, store.StatusReady, store.StatusFailed))
+	mux.HandleFunc("POST /api/demos/{id}/render", s.transition(store.StatusRenderQueued, store.StatusReady))
+	mux.HandleFunc("POST /api/demos/{id}/rehearse", s.transition(store.StatusQueued,
+		store.StatusNeedsReview, store.StatusReady, store.StatusFailed))
+	mux.HandleFunc("GET /api/demos/{id}/shots/{n}", s.getShot)
+	mux.HandleFunc("GET /api/demos/{id}/video", s.getVideo)
+
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "no such endpoint")
 	})
@@ -59,24 +95,15 @@ func (s *Server) Handler() http.Handler {
 	return h
 }
 
-// NewAgent builds the Agent for a resolved backend.
-func NewAgent(b agent.Backend) (agent.Agent, error) {
-	switch b.Kind {
-	case agent.BackendOpenAI:
-		return openai.New(b.BaseURL, b.APIKey(), b.Model), nil
-	case agent.BackendAnthropic:
-		return claude.New(b.APIKey(), b.Model), nil
-	case agent.BackendGemini:
-		return gemini.New(b.APIKey(), b.Model), nil
-	}
-	return nil, errors.New(b.Reason)
-}
-
 type statusResponse struct {
 	Version string        `json:"version"`
 	Planner agent.Backend `json:"planner"`
+	Speech  bool          `json:"speech"`
 	Sandbox component     `json:"sandbox"`
-	Store   component     `json:"store"`
+	// WindowsSandbox is set only when WINDOWS_SANDBOX_URL is configured.
+	WindowsSandbox *component `json:"windows_sandbox,omitempty"`
+	Store          component  `json:"store"`
+	LiveViewURL    string     `json:"live_view_url"`
 }
 
 type component struct {
@@ -86,10 +113,16 @@ type component struct {
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	resp := statusResponse{
-		Version: version.Version,
-		Planner: agent.ResolvePlanner(s.cfg, nil),
-		Sandbox: s.checkSandbox(r.Context()),
-		Store:   component{OK: true},
+		Version:     version.Version,
+		Planner:     s.settings.Planner(r.Context()),
+		Speech:      s.settings.Speech(r.Context()) != nil,
+		Sandbox:     s.checkSandbox(r.Context(), s.cfg.SandboxURL),
+		Store:       component{OK: true},
+		LiveViewURL: s.cfg.LiveViewURL,
+	}
+	if s.cfg.WindowsSandboxURL != "" {
+		c := s.checkSandbox(r.Context(), s.cfg.WindowsSandboxURL)
+		resp.WindowsSandbox = &c
 	}
 	if err := s.store.Ping(r.Context()); err != nil {
 		resp.Store = component{OK: false, Detail: err.Error()}
@@ -97,14 +130,14 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) checkSandbox(ctx context.Context) component {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.SandboxURL+"/health", nil)
+func (s *Server) checkSandbox(ctx context.Context, base string) component {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
 	if err != nil {
 		return component{Detail: err.Error()}
 	}
 	res, err := s.http.Do(req)
 	if err != nil {
-		return component{Detail: "sandbox not reachable at " + s.cfg.SandboxURL}
+		return component{Detail: "sandbox not reachable at " + base}
 	}
 	res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -113,36 +146,132 @@ func (s *Server) checkSandbox(ctx context.Context) component {
 	return component{OK: true}
 }
 
+// --- settings ---
+
+func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
+	v, err := s.settings.View(r.Context())
+	if err != nil {
+		s.internal(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v)
+}
+
+func (s *Server) putConnection(set func(context.Context, *settings.Update) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var u settings.Update
+		if !readJSON(w, r, &u) {
+			return
+		}
+		u.BaseURL = strings.TrimRight(strings.TrimSpace(u.BaseURL), "/")
+		u.Model = strings.TrimSpace(u.Model)
+		if u.BaseURL != "" && !isHTTPURL(u.BaseURL) {
+			writeError(w, http.StatusBadRequest, "base_url must be an http(s) URL")
+			return
+		}
+		if err := set(r.Context(), &u); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.getSettings(w, r)
+	}
+}
+
+func (s *Server) deleteConnection(set func(context.Context, *settings.Update) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := set(r.Context(), nil); err != nil {
+			s.internal(w, err)
+			return
+		}
+		s.getSettings(w, r)
+	}
+}
+
+type modelLister interface {
+	ListModels(ctx context.Context) ([]string, error)
+}
+
+// testModel lists the models of the effective planner connection, or of a
+// connection the user is about to save (request body).
 func (s *Server) testModel(w http.ResponseWriter, r *http.Request) {
-	b := agent.ResolvePlanner(s.cfg, nil)
+	b := s.settings.Planner(r.Context())
+	if r.ContentLength > 0 {
+		var in struct {
+			Kind    agent.BackendKind `json:"kind"`
+			BaseURL string            `json:"base_url"`
+			Model   string            `json:"model"`
+			APIKey  string            `json:"api_key"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		key := in.APIKey
+		if key == "" && in.Kind == b.Kind {
+			key = b.APIKey() // testing an edit without retyping the saved key
+		}
+		b = agent.Backend{Kind: in.Kind, BaseURL: strings.TrimRight(in.BaseURL, "/"), Model: in.Model}.WithAPIKey(key)
+	}
 	if !b.Configured() {
 		writeError(w, http.StatusBadRequest, b.Reason)
 		return
 	}
-	if b.Kind != agent.BackendOpenAI {
-		writeError(w, http.StatusNotImplemented, fmt.Sprintf("testing %s connections is not implemented yet", b.Kind))
+	ag, err := models.New(b)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	lister, ok := ag.(modelLister)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, fmt.Sprintf("testing %s connections is not supported", b.Kind))
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	start := time.Now()
-	models, err := openai.New(b.BaseURL, b.APIKey(), b.Model).ListModels(ctx)
+	list, err := lister.ListModels(ctx)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 	found := b.Model == ""
-	for _, m := range models {
-		if m == b.Model {
+	for _, m := range list {
+		if m == b.Model || strings.TrimPrefix(m, "models/") == b.Model {
 			found = true
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"models":      models,
-		"model_found": found,
-		"latency_ms":  time.Since(start).Milliseconds(),
+		"models": list, "model": b.Model, "model_found": found, "latency_ms": time.Since(start).Milliseconds(),
 	})
 }
+
+func (s *Server) testSpeech(w http.ResponseWriter, r *http.Request) {
+	sp := s.settings.Speech(r.Context())
+	if sp == nil {
+		writeError(w, http.StatusBadRequest, "narration is off: start the tts profile and set TTS_BASE_URL, or add a speech server in Settings")
+		return
+	}
+	var in struct {
+		Text  string `json:"text"`
+		Voice string `json:"voice"`
+	}
+	if r.ContentLength > 0 && !readJSON(w, r, &in) {
+		return
+	}
+	if in.Text == "" {
+		in.Text = "Hi! This is how your demo narration will sound."
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	audio, err := sp.Speak(ctx, in.Text, in.Voice)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Write(audio)
+}
+
+// --- apps ---
 
 func (s *Server) listApps(w http.ResponseWriter, r *http.Request) {
 	apps, err := s.store.ListApps(r.Context())
@@ -153,21 +282,42 @@ func (s *Server) listApps(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, apps)
 }
 
+func validApp(w http.ResponseWriter, a *store.App) bool {
+	a.Name = strings.TrimSpace(a.Name)
+	a.URL = strings.TrimSpace(a.URL)
+	a.Launch = strings.TrimSpace(a.Launch)
+	if a.Name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return false
+	}
+	switch a.Kind {
+	case "", "web":
+		a.Kind, a.Launch = "web", ""
+		if !isHTTPURL(a.URL) {
+			writeError(w, http.StatusBadRequest, "url must be an http(s) URL")
+			return false
+		}
+	case "desktop", "windows":
+		if a.URL != "" && !isHTTPURL(a.URL) {
+			writeError(w, http.StatusBadRequest, "the download URL must be an http(s) URL")
+			return false
+		}
+		if a.URL == "" && a.Launch == "" {
+			writeError(w, http.StatusBadRequest, "a desktop app needs a download URL or a launch command")
+			return false
+		}
+	default:
+		writeError(w, http.StatusBadRequest, `kind must be "web", "desktop" or "windows"`)
+		return false
+	}
+	return true
+}
+
 func (s *Server) createApp(w http.ResponseWriter, r *http.Request) {
 	var in store.App
-	if !readJSON(w, r, &in) {
+	if !readJSON(w, r, &in) || !validApp(w, &in) {
 		return
 	}
-	in.Name = strings.TrimSpace(in.Name)
-	if in.Name == "" {
-		writeError(w, http.StatusBadRequest, "name is required")
-		return
-	}
-	if u, err := url.Parse(in.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		writeError(w, http.StatusBadRequest, "url must be an http(s) URL")
-		return
-	}
-	in.Kind = "web" // desktop apps arrive in v0.3
 	app, err := s.store.CreateApp(r.Context(), in)
 	if err != nil {
 		s.internal(w, err)
@@ -175,6 +325,44 @@ func (s *Server) createApp(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusCreated, app)
 }
+
+func (s *Server) updateApp(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var in store.App
+	if !readJSON(w, r, &in) || !validApp(w, &in) {
+		return
+	}
+	in.ID = id
+	if err := s.store.UpdateApp(r.Context(), in); err != nil {
+		s.storeError(w, err)
+		return
+	}
+	app, _ := s.store.GetApp(r.Context(), id)
+	writeJSON(w, http.StatusOK, app)
+}
+
+func (s *Server) deleteApp(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	demos, _ := s.store.ListDemos(r.Context())
+	if err := s.store.DeleteApp(r.Context(), id); err != nil {
+		s.storeError(w, err)
+		return
+	}
+	for _, d := range demos {
+		if d.AppID == id {
+			os.RemoveAll(jobs.DemoDir(s.cfg.DataDir, d.ID))
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- demos ---
 
 func (s *Server) listDemos(w http.ResponseWriter, r *http.Request) {
 	demos, err := s.store.ListDemos(r.Context())
@@ -207,8 +395,323 @@ func (s *Server) createDemo(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, err)
 		return
 	}
-	// TODO(v0.1): hand the demo to the job queue to start the rehearsal.
+	s.wake()
 	writeJSON(w, http.StatusCreated, demo)
+}
+
+// importDemo creates a demo from a storyboard YAML file ("demos as code").
+// The app is matched by URL or created. The demo waits for review.
+func (s *Server) importDemo(w http.ResponseWriter, r *http.Request) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sb, err := storyboard.Parse(data)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ctx := r.Context()
+	kind := sb.App.Kind
+	if kind == "" {
+		kind = "web"
+	}
+	app, err := store.App{}, store.ErrNotFound
+	if sb.App.URL != "" {
+		app, err = s.store.FindAppByURL(ctx, sb.App.URL)
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		name := sb.App.Name
+		if name == "" {
+			name = cmp.Or(sb.App.URL, sb.App.Launch)
+		}
+		app, err = s.store.CreateApp(ctx, store.App{Name: name, Kind: kind, URL: sb.App.URL, Launch: sb.App.Launch})
+	}
+	if err != nil {
+		s.internal(w, err)
+		return
+	}
+	demo, err := s.store.CreateDemoWithStatus(ctx, app.ID, sb.Goal, store.StatusNeedsReview)
+	if err != nil {
+		s.internal(w, err)
+		return
+	}
+	path := filepath.Join(jobs.DemoDir(s.cfg.DataDir, demo.ID), "storyboard.yaml")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		s.internal(w, err)
+		return
+	}
+	if err := sb.Save(path); err != nil {
+		s.internal(w, err)
+		return
+	}
+	if err := s.store.SetStoryboard(ctx, demo.ID, path, store.StatusNeedsReview); err != nil {
+		s.internal(w, err)
+		return
+	}
+	demo, _ = s.store.GetDemo(ctx, demo.ID)
+	writeJSON(w, http.StatusCreated, demo)
+}
+
+func (s *Server) demo(w http.ResponseWriter, r *http.Request) (store.Demo, bool) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return store.Demo{}, false
+	}
+	d, err := s.store.GetDemo(r.Context(), id)
+	if err != nil {
+		s.storeError(w, err)
+		return store.Demo{}, false
+	}
+	return d, true
+}
+
+func (s *Server) getDemo(w http.ResponseWriter, r *http.Request) {
+	if d, ok := s.demo(w, r); ok {
+		writeJSON(w, http.StatusOK, d)
+	}
+}
+
+// running reports whether the worker is busy with a demo.
+func running(status string) bool {
+	switch status {
+	case store.StatusExploring, store.StatusRecording, store.StatusRendering:
+		return true
+	}
+	return false
+}
+
+func (s *Server) deleteDemo(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.demo(w, r)
+	if !ok {
+		return
+	}
+	if running(d.Status) {
+		writeError(w, http.StatusConflict, "the demo is "+d.Status+"; wait for it to finish")
+		return
+	}
+	if err := s.store.DeleteDemo(r.Context(), d.ID); err != nil {
+		s.storeError(w, err)
+		return
+	}
+	os.RemoveAll(jobs.DemoDir(s.cfg.DataDir, d.ID))
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type storyboardResponse struct {
+	Storyboard *storyboard.Storyboard `json:"storyboard"`
+	// Shots[i] is true when step i has a screenshot.
+	Shots []bool `json:"shots"`
+}
+
+func (s *Server) getStoryboard(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.demo(w, r)
+	if !ok {
+		return
+	}
+	if d.StoryboardPath == "" {
+		writeError(w, http.StatusNotFound, "no storyboard yet")
+		return
+	}
+	sb, err := storyboard.Load(d.StoryboardPath)
+	if err != nil {
+		s.internal(w, err)
+		return
+	}
+	shots := make([]bool, len(sb.Steps))
+	for i := range shots {
+		_, err := os.Stat(jobs.ShotPath(s.cfg.DataDir, d.ID, i))
+		shots[i] = err == nil
+	}
+	writeJSON(w, http.StatusOK, storyboardResponse{Storyboard: sb, Shots: shots})
+}
+
+func (s *Server) putStoryboard(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.demo(w, r)
+	if !ok {
+		return
+	}
+	if running(d.Status) || d.StoryboardPath == "" {
+		writeError(w, http.StatusConflict, "the storyboard can't be edited while the demo is "+d.Status)
+		return
+	}
+	var in struct {
+		Storyboard storyboard.Storyboard `json:"storyboard"`
+		// Shots maps each new step to the old step whose screenshot it
+		// keeps (-1 for none), so reordering keeps pictures with steps.
+		Shots []int `json:"shots"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	sb := &in.Storyboard
+	if err := sb.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if in.Shots != nil {
+		if err := s.reorderShots(d.ID, in.Shots); err != nil {
+			s.internal(w, err)
+			return
+		}
+	}
+	if err := sb.Save(d.StoryboardPath); err != nil {
+		s.internal(w, err)
+		return
+	}
+	s.getStoryboard(w, r)
+}
+
+// reorderShots renames screenshots to follow edited steps.
+func (s *Server) reorderShots(id int64, from []int) error {
+	dir := filepath.Join(jobs.DemoDir(s.cfg.DataDir, id), "shots")
+	old := map[int][]byte{}
+	for _, i := range from {
+		if i >= 0 {
+			if data, err := os.ReadFile(jobs.ShotPath(s.cfg.DataDir, id, i)); err == nil {
+				old[i] = data
+			}
+		}
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	for n, i := range from {
+		if data, ok := old[i]; ok {
+			if err := os.WriteFile(jobs.ShotPath(s.cfg.DataDir, id, n), data, 0o644); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) downloadStoryboard(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.demo(w, r)
+	if !ok {
+		return
+	}
+	if d.StoryboardPath == "" {
+		writeError(w, http.StatusNotFound, "no storyboard yet")
+		return
+	}
+	w.Header().Set("Content-Type", "application/yaml")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="demo-%d.yaml"`, d.ID))
+	http.ServeFile(w, r, d.StoryboardPath)
+}
+
+// transition moves a demo to status to from one of from, and wakes the worker.
+func (s *Server) transition(to string, from ...string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		d, ok := s.demo(w, r)
+		if !ok {
+			return
+		}
+		if (to == store.StatusRecordQueued || to == store.StatusRenderQueued) && d.StoryboardPath == "" {
+			writeError(w, http.StatusConflict, "there is no storyboard to record yet")
+			return
+		}
+		d, err := s.store.Transition(r.Context(), d.ID, to, from...)
+		if err != nil {
+			s.storeError(w, err)
+			return
+		}
+		s.wake()
+		writeJSON(w, http.StatusOK, d)
+	}
+}
+
+func (s *Server) getShot(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.demo(w, r)
+	if !ok {
+		return
+	}
+	n, err := strconv.Atoi(r.PathValue("n"))
+	if err != nil || n < 0 || n > 10000 {
+		writeError(w, http.StatusBadRequest, "bad step number")
+		return
+	}
+	path := jobs.ShotPath(s.cfg.DataDir, d.ID, n)
+	if _, err := os.Stat(path); err != nil {
+		writeError(w, http.StatusNotFound, "no screenshot for this step")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeFile(w, r, path)
+}
+
+func (s *Server) getVideo(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.demo(w, r)
+	if !ok {
+		return
+	}
+	if d.VideoPath == "" {
+		writeError(w, http.StatusNotFound, "no video yet")
+		return
+	}
+	if r.URL.Query().Get("download") != "" {
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.mp4"`, fileName(d)))
+	}
+	w.Header().Set("Cache-Control", "no-cache")
+	http.ServeFile(w, r, d.VideoPath)
+}
+
+// fileName makes a download name from the goal.
+func fileName(d store.Demo) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(d.Goal) {
+		if b.Len() >= 50 {
+			break
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case b.Len() > 0 && !strings.HasSuffix(b.String(), "-"):
+			b.WriteByte('-')
+		}
+	}
+	name := strings.Trim(b.String(), "-")
+	if name == "" {
+		name = fmt.Sprintf("demo-%d", d.ID)
+	}
+	return name
+}
+
+func (s *Server) wake() {
+	if s.worker != nil {
+		s.worker.Wake()
+	}
+}
+
+// --- helpers ---
+
+func isHTTPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+func pathID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "bad id")
+		return 0, false
+	}
+	return id, true
+}
+
+func (s *Server) storeError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not found")
+	case errors.Is(err, store.ErrConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	default:
+		s.internal(w, err)
+	}
 }
 
 // requirePassword enables HTTP basic auth when APP_PASSWORD is set.
@@ -237,7 +740,8 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		if strings.HasPrefix(r.URL.Path, "/api/") {
+		// Polling endpoints would flood the log.
+		if strings.HasPrefix(r.URL.Path, "/api/") && !(r.Method == http.MethodGet && rec.status < 400) {
 			s.log.Info("request", "method", r.Method, "path", r.URL.Path, "status", rec.status, "ms", time.Since(start).Milliseconds())
 		}
 	})

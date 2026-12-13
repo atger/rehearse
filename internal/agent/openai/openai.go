@@ -21,12 +21,6 @@ import (
 	"github.com/atger/rehearse/internal/agent"
 )
 
-// maxHistory is how many recent steps are sent to the model.
-const maxHistory = 12
-
-// maxUITree caps the UI tree text sent per step (characters).
-const maxUITree = 24000
-
 // Client talks to one OpenAI-compatible server.
 type Client struct {
 	BaseURL string
@@ -80,7 +74,7 @@ func (c *Client) Step(ctx context.Context, goal string, history []agent.Step, ob
 	body := chatRequest{
 		Model: c.Model,
 		Messages: []message{
-			{Role: "system", Content: systemPrompt},
+			{Role: "system", Content: agent.SystemPrompt},
 			{Role: "user", Content: userContent(goal, history, obs)},
 		},
 		ResponseFormat: &responseFormat{
@@ -88,7 +82,7 @@ func (c *Client) Step(ctx context.Context, goal string, history []agent.Step, ob
 			JSONSchema: jsonSchema{
 				Name:   "next_actions",
 				Strict: true,
-				Schema: actionsSchema,
+				Schema: agent.ActionsSchema,
 			},
 		},
 		Temperature: 0,
@@ -111,7 +105,18 @@ func (c *Client) Step(ctx context.Context, goal string, history []agent.Step, ob
 	if len(resp.Choices) == 0 {
 		return nil, errors.New("model returned no choices")
 	}
-	return parseActions(resp.Choices[0].Message.Content)
+	return agent.ParseActions(resp.Choices[0].Message.Content)
+}
+
+func userContent(goal string, history []agent.Step, obs agent.Observation) []contentPart {
+	parts := []contentPart{{Type: "text", Text: agent.UserText(goal, history, obs)}}
+	if len(obs.Screenshot) > 0 {
+		parts = append(parts, contentPart{
+			Type:     "image_url",
+			ImageURL: &imageURL{URL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(obs.Screenshot)},
+		})
+	}
+	return parts
 }
 
 func (c *Client) auth(req *http.Request) {
@@ -131,115 +136,12 @@ func (c *Client) do(req *http.Request, out any) error {
 		return err
 	}
 	if res.StatusCode/100 != 2 {
-		return fmt.Errorf("%s %s: %s: %s", req.Method, req.URL.Path, res.Status, truncate(string(data), 300))
+		return &agent.ServiceError{Status: res.StatusCode, Err: fmt.Errorf("%s %s: %s: %s", req.Method, req.URL.Path, res.Status, agent.Truncate(string(data), 300))}
 	}
 	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("decoding response: %w", err)
 	}
 	return nil
-}
-
-// parseActions decodes and validates the model's JSON answer.
-func parseActions(content string) ([]agent.Action, error) {
-	content = strings.TrimSpace(content)
-	// Some servers wrap JSON in a Markdown fence even in JSON mode.
-	content = strings.TrimPrefix(content, "```json")
-	content = strings.TrimPrefix(content, "```")
-	content = strings.TrimSuffix(content, "```")
-
-	var out struct {
-		Actions []agent.Action `json:"actions"`
-	}
-	if err := json.Unmarshal([]byte(content), &out); err != nil {
-		return nil, fmt.Errorf("model output is not valid JSON: %w", err)
-	}
-	if len(out.Actions) == 0 {
-		return nil, errors.New("model returned no actions")
-	}
-	for i, a := range out.Actions {
-		if err := a.Validate(); err != nil {
-			return nil, fmt.Errorf("action %d: %w", i, err)
-		}
-	}
-	return out.Actions, nil
-}
-
-func userContent(goal string, history []agent.Step, obs agent.Observation) []contentPart {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Goal: %s\n\n", goal)
-	if obs.URL != "" || obs.Title != "" {
-		fmt.Fprintf(&b, "Current page: %s (%s)\n\n", obs.Title, obs.URL)
-	}
-	if len(history) > 0 {
-		b.WriteString("Steps so far:\n")
-		start := max(0, len(history)-maxHistory)
-		for i, s := range history[start:] {
-			fmt.Fprintf(&b, "%d. %s %s %s -> %s\n", start+i+1, s.Action.Kind, s.Action.Label, s.Action.Text, s.Result)
-		}
-		b.WriteString("\n")
-	}
-	if obs.UITree != "" {
-		b.WriteString("UI elements (use element_id to target them):\n")
-		b.WriteString(truncate(obs.UITree, maxUITree))
-		b.WriteString("\n")
-	}
-	parts := []contentPart{{Type: "text", Text: b.String()}}
-	if len(obs.Screenshot) > 0 {
-		parts = append(parts, contentPart{
-			Type:     "image_url",
-			ImageURL: &imageURL{URL: "data:image/png;base64," + base64.StdEncoding.EncodeToString(obs.Screenshot)},
-		})
-	}
-	return parts
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "\n…(truncated)"
-}
-
-const systemPrompt = `You operate a software product to plan a short demo video.
-Each turn you see the goal, the steps taken so far, a list of UI elements with IDs, and a screenshot.
-Return the next 1 to 3 actions as JSON.
-
-Rules:
-- Target elements by element_id from the UI list whenever possible; use x/y pixel coordinates only when the element is not listed.
-- Give every action a short label naming its target, e.g. "New invoice button".
-- Write a one-sentence narration for each action, as a friendly product expert speaking to a new user.
-- Type realistic sample data, never real personal data.
-- When the goal is fully shown on screen, return a single action of kind "done".`
-
-// actionsSchema is the JSON schema for the model's answer.
-var actionsSchema = map[string]any{
-	"type":                 "object",
-	"additionalProperties": false,
-	"required":             []string{"actions"},
-	"properties": map[string]any{
-		"actions": map[string]any{
-			"type":     "array",
-			"minItems": 1,
-			"maxItems": 3,
-			"items": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"kind", "element_id", "label", "x", "y", "text", "narration"},
-				"properties": map[string]any{
-					"kind": map[string]any{
-						"type": "string",
-						"enum": []string{"click", "double_click", "type", "key", "scroll", "navigate", "wait", "done"},
-					},
-					"element_id": map[string]any{"type": "string"},
-					"label":      map[string]any{"type": "string"},
-					"x":          map[string]any{"type": "integer"},
-					"y":          map[string]any{"type": "integer"},
-					"text":       map[string]any{"type": "string"},
-					"narration":  map[string]any{"type": "string"},
-				},
-			},
-		},
-	},
 }
 
 type chatRequest struct {

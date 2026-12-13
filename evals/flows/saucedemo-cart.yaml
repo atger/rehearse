@@ -1,0 +1,10 @@
+name: saucedemo-cart
+goal: Log in, add the Sauce Labs Backpack to the cart, and open the cart.
+app:
+  name: Swag Labs (demo shop)
+  url: https://www.saucedemo.com/
+notes: Log in with username standard_user and password secret_sauce.
+reference_steps: 5 # username, password, Login, Add to cart, cart icon
+expect:
+  - /cart.html
+  - Sauce Labs Backpack

@@ -2,6 +2,9 @@
 //
 //	rehearse serve                 start the web UI and API (default)
 //	rehearse validate FILE.yaml    check a storyboard file
+//	rehearse rehearse -url URL "GOAL"   rehearse a goal and write a storyboard
+//	rehearse record FILE.yaml      record a storyboard and download the video
+//	rehearse eval DIR              score the configured model on eval flows
 //	rehearse healthcheck           exit 0 if the local server answers (for Docker)
 //	rehearse version               print the version
 package main
@@ -20,7 +23,11 @@ import (
 
 	"github.com/atger/rehearse/internal/agent"
 	"github.com/atger/rehearse/internal/config"
+	"github.com/atger/rehearse/internal/jobs"
+	"github.com/atger/rehearse/internal/models"
+	"github.com/atger/rehearse/internal/sandbox"
 	"github.com/atger/rehearse/internal/server"
+	"github.com/atger/rehearse/internal/settings"
 	"github.com/atger/rehearse/internal/store"
 	"github.com/atger/rehearse/internal/storyboard"
 	"github.com/atger/rehearse/internal/version"
@@ -31,9 +38,19 @@ const usage = `rehearse: an AI agent rehearses your app, then records a polished
 Usage:
   rehearse serve                 start the web UI and API (default)
   rehearse validate FILE.yaml    check a storyboard file
+  rehearse rehearse -url URL [-o storyboard.yaml] "GOAL"
+                                 rehearse a goal and write the storyboard
+  rehearse record [-o demo.mp4] [-write-back] FILE.yaml
+                                 record a storyboard and download the video
+  rehearse eval [-model NAME] evals/flows
+                                 score a model on the eval flows (see evals/)
   rehearse version               print the version
 
-Configuration is read from environment variables; see .env.example.
+The rehearse and record commands use a running rehearse server
+($REHEARSE_URL, default http://localhost:8080; $REHEARSE_PASSWORD if set).
+Run "rehearse COMMAND -h" for a command's flags.
+
+Server configuration is read from environment variables; see .env.example.
 `
 
 func main() {
@@ -49,6 +66,12 @@ func main() {
 		err = validate(os.Args[2:])
 	case "healthcheck":
 		err = healthcheck()
+	case "record":
+		err = recordCmd(os.Args[2:])
+	case "rehearse":
+		err = rehearseCmd(os.Args[2:])
+	case "eval":
+		err = evalCmd(os.Args[2:])
 	case "version", "--version", "-v":
 		fmt.Println("rehearse", version.Version)
 	case "help", "--help", "-h":
@@ -79,13 +102,31 @@ func serve() error {
 	}
 	defer st.Close()
 
-	planner := agent.ResolvePlanner(cfg, nil)
+	set, err := settings.Open(st, cfg)
+	if err != nil {
+		return err
+	}
+	planner := set.Planner(ctx)
 	log.Info("starting rehearse", "version", version.Version, "addr", cfg.Addr, "data", cfg.DataDir,
 		"planner", planner.Kind, "model", planner.Model, "why", planner.Reason)
 
+	worker := jobs.New(jobs.Deps{
+		Store:          st,
+		Sandbox:        sandbox.New(cfg.SandboxURL),
+		WindowsSandbox: windowsSandbox(cfg),
+		DataDir:        cfg.DataDir,
+		RecordingsDir:  cfg.RecordingsDir,
+		Log:            log,
+		Planner:        func(ctx context.Context) (agent.Agent, error) { return models.New(set.Planner(ctx)) },
+		Speech:         set.Speech,
+	})
+	workerDone := make(chan struct{})
+	go func() { worker.Run(ctx); close(workerDone) }()
+	defer func() { <-workerDone }()
+
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           server.New(cfg, st, log).Handler(),
+		Handler:           server.New(cfg, st, set, worker, log).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errc := make(chan error, 1)
@@ -130,4 +171,11 @@ func healthcheck() error {
 		return fmt.Errorf("health check returned %s", res.Status)
 	}
 	return nil
+}
+
+func windowsSandbox(cfg config.Config) *sandbox.Client {
+	if cfg.WindowsSandboxURL == "" {
+		return nil
+	}
+	return sandbox.New(cfg.WindowsSandboxURL)
 }

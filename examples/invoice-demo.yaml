@@ -13,20 +13,20 @@ options:
   pace_ms: 800
 steps:
   - kind: click
-    element_id: nav-sales
+    selector: role=link[name="Sales"]
     label: Sales menu
     narration: Everything about billing lives under Sales.
   - kind: click
-    element_id: btn-new-invoice
+    selector: role=button[name="New invoice"]
     label: New invoice button
     narration: Click New Invoice to get started.
   - kind: type
-    element_id: input-customer
+    selector: '[placeholder="Customer name"]'
     label: Customer field
     text: Globex Ltd
     narration: Pick your customer, or type a new name.
   - kind: click
-    element_id: btn-send
+    selector: '[data-testid="send-invoice"]'
     label: Send button
     narration: When it looks right, send it straight from here.
     pause_ms: 1500

@@ -14,6 +14,10 @@ import (
 // and CLAUDE_MODEL is not.
 const DefaultClaudeModel = "claude-opus-5-5"
 
+// DefaultGeminiModel is the Gemini model used when GEMINI_API_KEY is set and
+// GEMINI_MODEL is not.
+const DefaultGeminiModel = "gemini-3.8-flash"
+
 // Config is the process-wide configuration read at startup.
 type Config struct {
 	// Addr is the address the HTTP server listens on.
@@ -31,18 +35,29 @@ type Config struct {
 
 	// Self-hosted OpenAI-compatible server (vLLM, Ollama, ...): used when no
 	// cloud key is set.
-	ModelBaseURL  string
-	ModelAPIKey   string
-	PlannerModel  string
-	GrounderModel string
+	ModelBaseURL string
+	ModelAPIKey  string
+	PlannerModel string
 
 	// TTSBaseURL points at an OpenAI-compatible speech endpoint (Kokoro).
 	TTSBaseURL string
 
 	// SandboxURL is the sandbox agent's base URL.
 	SandboxURL string
-	// PlaywrightURL is the Playwright server's WebSocket endpoint in the sandbox.
-	PlaywrightURL string
+	// WindowsSandboxURL is the Windows sandbox agent's base URL, if one is
+	// running (the "windows" Compose profile). Windows apps need it.
+	WindowsSandboxURL string
+	// LiveViewURL is the noVNC page that shows the sandbox's screen; the
+	// browser opens it, so it must be reachable from the user's machine.
+	LiveViewURL string
+	// RecordingsDir is where the sandbox writes recordings (a volume shared
+	// with the sandbox in Docker Compose).
+	RecordingsDir string
+	// TTSModel and TTSAPIKey are passed to the speech endpoint.
+	TTSModel  string
+	TTSAPIKey string
+	// TTSVoice is the default narration voice; storyboards can override it.
+	TTSVoice string
 
 	// InContainer is true inside the Docker image, where the app listens on
 	// 0.0.0.0 and Compose publishes the port on 127.0.0.1 only.
@@ -63,22 +78,27 @@ func FromLookup(lookup func(string) (string, bool)) Config {
 		}
 		return def
 	}
+	dataDir := get("REHEARSE_DATA_DIR", "./data")
 	return Config{
-		Addr:            get("REHEARSE_ADDR", "127.0.0.1:8080"),
-		DataDir:         get("REHEARSE_DATA_DIR", "./data"),
-		AppPassword:     get("APP_PASSWORD", ""),
-		AnthropicAPIKey: get("ANTHROPIC_API_KEY", ""),
-		ClaudeModel:     get("CLAUDE_MODEL", DefaultClaudeModel),
-		GeminiAPIKey:    get("GEMINI_API_KEY", ""),
-		GeminiModel:     get("GEMINI_MODEL", ""),
-		ModelBaseURL:    strings.TrimRight(get("MODEL_BASE_URL", ""), "/"),
-		ModelAPIKey:     get("MODEL_API_KEY", ""),
-		PlannerModel:    get("PLANNER_MODEL", ""),
-		GrounderModel:   get("GROUNDER_MODEL", ""),
-		TTSBaseURL:      strings.TrimRight(get("TTS_BASE_URL", ""), "/"),
-		SandboxURL:      strings.TrimRight(get("SANDBOX_URL", "http://localhost:7070"), "/"),
-		PlaywrightURL:   get("PLAYWRIGHT_URL", "ws://localhost:3000/"),
-		InContainer:     get("REHEARSE_IN_CONTAINER", "") == "1",
+		RecordingsDir:     get("RECORDINGS_DIR", dataDir+"/recordings"),
+		Addr:              get("REHEARSE_ADDR", "127.0.0.1:8080"),
+		DataDir:           dataDir,
+		AppPassword:       get("APP_PASSWORD", ""),
+		AnthropicAPIKey:   get("ANTHROPIC_API_KEY", ""),
+		ClaudeModel:       get("CLAUDE_MODEL", DefaultClaudeModel),
+		GeminiAPIKey:      get("GEMINI_API_KEY", ""),
+		GeminiModel:       get("GEMINI_MODEL", DefaultGeminiModel),
+		ModelBaseURL:      strings.TrimRight(get("MODEL_BASE_URL", ""), "/"),
+		ModelAPIKey:       get("MODEL_API_KEY", ""),
+		PlannerModel:      get("PLANNER_MODEL", ""),
+		TTSBaseURL:        strings.TrimRight(get("TTS_BASE_URL", ""), "/"),
+		SandboxURL:        strings.TrimRight(get("SANDBOX_URL", "http://localhost:7070"), "/"),
+		WindowsSandboxURL: strings.TrimRight(get("WINDOWS_SANDBOX_URL", ""), "/"),
+		TTSModel:          get("TTS_MODEL", ""),
+		LiveViewURL:       get("LIVE_VIEW_URL", "http://localhost:6080/vnc.html"),
+		TTSAPIKey:         get("TTS_API_KEY", ""),
+		TTSVoice:          get("TTS_VOICE", ""),
+		InContainer:       get("REHEARSE_IN_CONTAINER", "") == "1",
 	}
 }
 

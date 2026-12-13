@@ -34,10 +34,15 @@ var validKinds = map[ActionKind]bool{
 }
 
 // Action is one step the sandbox performs. Targets are given by ElementID
-// (from the UI tree) when possible, and by X/Y screen coordinates otherwise.
+// (from the UI tree) or Selector when possible, and by X/Y screen
+// coordinates otherwise.
 type Action struct {
 	Kind      ActionKind `json:"kind" yaml:"kind"`
 	ElementID string     `json:"element_id,omitempty" yaml:"element_id,omitempty"`
+	// Selector is a stable Playwright selector for the target. The sandbox
+	// fills it in during rehearsal so replay finds the element again;
+	// element IDs only last for one observation.
+	Selector string `json:"selector,omitempty" yaml:"selector,omitempty"`
 	// Label is a human-readable description of the target ("Save button").
 	Label string `json:"label,omitempty" yaml:"label,omitempty"`
 	X     int    `json:"x,omitempty" yaml:"x,omitempty"`
@@ -60,11 +65,11 @@ func (a Action) Validate() error {
 	if !validKinds[a.Kind] {
 		return fmt.Errorf("unknown action kind %q", a.Kind)
 	}
-	hasTarget := a.ElementID != "" || a.X != 0 || a.Y != 0
+	hasTarget := a.ElementID != "" || a.Selector != "" || a.X != 0 || a.Y != 0
 	switch a.Kind {
 	case Click, DoubleClick:
 		if !hasTarget {
-			return fmt.Errorf("%s needs element_id or x/y", a.Kind)
+			return fmt.Errorf("%s needs element_id, selector or x/y", a.Kind)
 		}
 	case Type, Key:
 		if a.Text == "" {
@@ -111,3 +116,21 @@ type Agent interface {
 
 // ErrNotImplemented is returned by adapters that are not built yet.
 var ErrNotImplemented = errors.New("not implemented yet")
+
+// ServiceError is an error response from the model server itself (bad key,
+// no credit, unknown model, rate limit), as opposed to a bad answer from the
+// model.
+type ServiceError struct {
+	Status int // HTTP status code
+	Err    error
+}
+
+func (e *ServiceError) Error() string { return e.Err.Error() }
+func (e *ServiceError) Unwrap() error { return e.Err }
+
+// Retryable reports whether trying again later may succeed: rate limits,
+// timeouts and server errors. Other 4xx errors (401, 402, 403, 404, 400) will
+// fail the same way every time.
+func (e *ServiceError) Retryable() bool {
+	return e.Status == 408 || e.Status == 429 || e.Status >= 500
+}

@@ -13,14 +13,14 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: ghcr.io/atger/rehearse:latest
+    image: ghcr.io/atger/rehearse:${REHEARSE_TAG:-latest}
     restart: unless-stopped
     env_file:
       - path: .env
         required: false # works before you create .env; the setup page explains what's missing
     environment:
       SANDBOX_URL: http://sandbox:7070
-      PLAYWRIGHT_URL: ws://sandbox:3000/
+      RECORDINGS_DIR: /recordings
     ports:
       # localhost only; set REHEARSE_PORT in .env if 8080 is taken
       - "127.0.0.1:${REHEARSE_PORT:-8080}:8080"
@@ -30,6 +30,7 @@ services:
       - data:/data
       - recordings:/recordings:ro
     networks: [models, sandbox]
+    extra_hosts: ["host.docker.internal:host-gateway"] # e.g. Ollama on your machine
     depends_on:
       sandbox:
         condition: service_started
@@ -38,7 +39,7 @@ services:
     build:
       context: .
       dockerfile: sandbox/Dockerfile
-    image: ghcr.io/atger/rehearse-sandbox:latest
+    image: ghcr.io/atger/rehearse-sandbox:${REHEARSE_TAG:-latest}
     restart: unless-stopped
     shm_size: 2gb # Chromium needs more shared memory than Docker's default
     ports:
@@ -48,6 +49,9 @@ services:
     # The sandbox reaches the internet (the app being demoed) but not the
     # model services on the "models" network.
     networks: [sandbox]
+    # Apps running on your machine: http://host.docker.internal:PORT
+    # (built into Docker Desktop and Colima; this line adds it on Linux).
+    extra_hosts: ["host.docker.internal:host-gateway"]
 
   vllm:
     profiles: [vllm]
@@ -85,6 +89,34 @@ services:
     restart: unless-stopped
     networks: [models]
 
+  # Windows apps (optional): a Windows VM running the rehearse sandbox agent.
+  # Needs a Linux host with KVM. Run `make windows-agent` first, then start it
+  # with `docker compose --profile windows up -d` and set
+  # WINDOWS_SANDBOX_URL=http://windows:7070 in .env. See docs/windows.md.
+  windows:
+    profiles: [windows]
+    image: dockurr/windows:latest
+    restart: unless-stopped
+    environment:
+      VERSION: "11"
+      RAM_SIZE: "6G"
+      CPU_CORES: "4"
+      DISK_SIZE: "64G"
+      # Forward the agent's port to the VM.
+      USER_PORTS: "7070"
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+    cap_add: [NET_ADMIN]
+    ports:
+      # Watch the VM (and Windows setup) in a browser, localhost only.
+      - "127.0.0.1:8006:8006"
+    volumes:
+      - windows:/storage
+      - ./sandbox/windows/oem:/oem
+    networks: [sandbox]
+    stop_grace_period: 2m
+
 networks:
   models: {}
   sandbox: {}
@@ -94,3 +126,4 @@ volumes:
   recordings: {}
   hf-cache: {}
   ollama: {}
+  windows: {}

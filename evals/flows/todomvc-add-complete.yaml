@@ -1,0 +1,9 @@
+name: todomvc-add-complete
+goal: Add a todo called "Buy milk" and mark it as completed.
+app:
+  name: TodoMVC
+  url: https://todomvc.com/examples/react/dist/
+reference_steps: 3 # type, Enter, tick the checkbox
+expect:
+  - Buy milk
+  - " checked" # a ticked checkbox (" unchecked" doesn't match)

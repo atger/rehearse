@@ -1,0 +1,8 @@
+name: wikipedia-search
+goal: Search Wikipedia for Ada Lovelace and open her article.
+app:
+  name: Wikipedia
+  url: https://en.wikipedia.org/wiki/Main_Page
+reference_steps: 2 # type in search, Enter (or pick the suggestion)
+expect:
+  - /wiki/Ada_Lovelace

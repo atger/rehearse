@@ -50,9 +50,10 @@ func TestResolvePlanner(t *testing.T) {
 			wantModel: config.DefaultClaudeModel,
 		},
 		{
-			name:     "gemini key",
-			env:      map[string]string{"GEMINI_API_KEY": "g"},
-			wantKind: BackendGemini,
+			name:      "gemini key",
+			env:       map[string]string{"GEMINI_API_KEY": "g"},
+			wantKind:  BackendGemini,
+			wantModel: config.DefaultGeminiModel,
 		},
 		{
 			name:      "saved setting wins over env",

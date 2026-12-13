@@ -1,0 +1,9 @@
+name: internet-login
+goal: Log in and show the secure area.
+app:
+  name: The Internet
+  url: https://the-internet.herokuapp.com/login
+notes: Log in with username tomsmith and password SuperSecretPassword!
+reference_steps: 3 # username, password, Login
+expect:
+  - /secure

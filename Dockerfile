@@ -23,7 +23,7 @@ RUN CGO_ENABLED=0 go build \
 # --- Runtime ---
 FROM debian:trixie-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
+ && apt-get install -y --no-install-recommends ca-certificates ffmpeg fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --uid 10001 rehearse \
  && mkdir -p /data && chown rehearse /data

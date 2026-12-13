@@ -1,0 +1,17 @@
+{
+  "name": "rehearse-sandbox",
+  "private": true,
+  "description": "Runs inside the sandbox container: drives Chromium and records the screen for rehearse.",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p .",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "playwright-core": "1.64.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.0.2"
+  }
+}

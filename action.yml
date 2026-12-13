@@ -1,0 +1,116 @@
+name: rehearse
+description: Re-record product demo videos from storyboard files, so demos stay current with your app.
+author: rehearse contributors
+branding:
+  icon: video
+  color: blue
+
+inputs:
+  storyboards:
+    description: Storyboard files to record (a glob, relative to the workspace).
+    default: demos/*.yaml
+  output-dir:
+    description: Where to write the videos.
+    default: demo-videos
+  version:
+    description: rehearse image version to use (a release tag, or latest).
+    default: latest
+  anthropic-api-key:
+    description: Optional. Lets the agent repair steps that no longer match the app.
+    default: ""
+  gemini-api-key:
+    description: Optional. Same as anthropic-api-key, with Gemini.
+    default: ""
+  model-base-url:
+    description: Optional. An OpenAI-compatible model server for repairs.
+    default: ""
+  planner-model:
+    description: Model name for model-base-url.
+    default: ""
+  tts-base-url:
+    description: Optional. An OpenAI-compatible speech endpoint for narration.
+    default: ""
+  write-back:
+    description: Save repaired steps back into the storyboard files.
+    default: "false"
+
+outputs:
+  videos:
+    description: Newline-separated paths of the recorded videos.
+    value: ${{ steps.record.outputs.videos }}
+
+runs:
+  using: composite
+  steps:
+    - name: Start rehearse
+      shell: bash
+      env:
+        COMPOSE_FILE: ${{ github.action_path }}/docker-compose.yml
+        REHEARSE_TAG: ${{ inputs.version }}
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        GEMINI_API_KEY: ${{ inputs.gemini-api-key }}
+        MODEL_BASE_URL: ${{ inputs.model-base-url }}
+        PLANNER_MODEL: ${{ inputs.planner-model }}
+        TTS_BASE_URL: ${{ inputs.tts-base-url }}
+      run: |
+        set -euo pipefail
+        cd "${{ github.action_path }}"
+        # Pass the inputs through .env so Compose hands them to the app.
+        : > .env
+        for v in ANTHROPIC_API_KEY GEMINI_API_KEY MODEL_BASE_URL PLANNER_MODEL TTS_BASE_URL; do
+          [ -n "${!v}" ] && printf '%s=%s\n' "$v" "${!v}" >> .env
+        done
+        docker compose pull --quiet app sandbox
+        docker compose up -d --no-build app sandbox
+        for i in $(seq 90); do
+          curl -fsS http://127.0.0.1:8080/api/health >/dev/null 2>&1 && exit 0
+          sleep 2
+        done
+        docker compose logs app sandbox
+        echo "rehearse did not start" >&2
+        exit 1
+
+    - name: Record storyboards
+      id: record
+      shell: bash
+      env:
+        REHEARSE_TAG: ${{ inputs.version }}
+        PATTERN: ${{ inputs.storyboards }}
+        OUT: ${{ inputs.output-dir }}
+        WRITE_BACK: ${{ inputs.write-back }}
+      run: |
+        set -euo pipefail
+        shopt -s globstar nullglob
+        files=( $PATTERN )
+        if [ ${#files[@]} -eq 0 ]; then
+          echo "No storyboards match $PATTERN" >&2
+          exit 1
+        fi
+        mkdir -p "$OUT"
+        flags=()
+        [ "$WRITE_BACK" = "true" ] && flags+=(-write-back)
+        videos=""
+        for f in "${files[@]}"; do
+          name="$(basename "${f%.*}")"
+          docker run --rm --network host --user "$(id -u):$(id -g)" \
+            -v "$PWD:/work" -w /work -e REHEARSE_URL=http://127.0.0.1:8080 \
+            "ghcr.io/atger/rehearse:${REHEARSE_TAG}" record "${flags[@]}" -o "$OUT/$name.mp4" "$f"
+          videos+="$OUT/$name.mp4"$'\n'
+        done
+        {
+          echo "videos<<EOF"
+          printf '%s' "$videos"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Stop rehearse
+      if: always()
+      shell: bash
+      env:
+        COMPOSE_FILE: ${{ github.action_path }}/docker-compose.yml
+        REHEARSE_TAG: ${{ inputs.version }}
+      run: |
+        cd "${{ github.action_path }}"
+        docker compose logs --tail 50 app || true
+        docker compose down -v || true
+        rm -f .env
